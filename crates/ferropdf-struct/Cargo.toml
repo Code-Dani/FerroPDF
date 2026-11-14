@@ -1,0 +1,16 @@
+[package]
+name = "ferropdf-struct"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Pure-Rust structural PDF manipulation (merge, split, rotate, inspect, metadata) via lopdf."
+
+[dependencies]
+ferropdf-core = { path = "../ferropdf-core" }
+lopdf.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

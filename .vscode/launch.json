@@ -1,0 +1,33 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "Debug FerroPDF GUI (app-ui)",
+      "cargo": {
+        "args": ["build", "--bin=ferropdf", "--package=ferropdf-ui"],
+        "filter": {
+          "name": "ferropdf",
+          "kind": "bin"
+        }
+      },
+      "args": [],
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "Debug FerroPDF CLI (app-cli)",
+      "cargo": {
+        "args": ["build", "--bin=ferropdf-cli", "--package=ferropdf-cli"],
+        "filter": {
+          "name": "ferropdf-cli",
+          "kind": "bin"
+        }
+      },
+      "args": ["--help"],
+      "cwd": "${workspaceFolder}"
+    }
+  ]
+}

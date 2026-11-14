@@ -1,0 +1,24 @@
+[package]
+name = "ferropdf-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Cross-platform desktop GUI for FerroPDF built with Iced."
+
+[[bin]]
+name = "ferropdf"
+path = "src/main.rs"
+
+[dependencies]
+ferropdf-core = { path = "../ferropdf-core" }
+ferropdf-render = { path = "../ferropdf-render" }
+ferropdf-struct = { path = "../ferropdf-struct" }
+iced.workspace = true
+rfd.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

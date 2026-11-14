@@ -1,0 +1,15 @@
+[package]
+name = "ferropdf-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Core document model, undo/redo command history, and LRU bitmap cache for FerroPDF."
+
+[dependencies]
+parking_lot.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

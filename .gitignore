@@ -1,0 +1,42 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Note: Cargo.lock is intentionally tracked for binary/application reproducibility
+# (if publishing purely as libraries, you may uncomment Cargo.lock).
+
+# IDE & Editors
+.vs/
+.idea/
+*.iml
+*.suo
+*.user
+*.sln.docstates
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+!.vscode/launch.json
+!.vscode/tasks.json
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+~$*
+
+# Native PDFium binaries & local downloads
+assets/bin/*.dll
+assets/bin/*.so
+assets/bin/*.dylib
+third_party/
+*.dll
+*.so
+*.dylib
+
+# Logs, temporary test outputs & local sample PDFs
+*.log
+*.tmp
+tmp/
+samples/*.pdf
+!samples/minimal_sample.pdf

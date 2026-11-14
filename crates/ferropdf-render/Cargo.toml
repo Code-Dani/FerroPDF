@@ -1,0 +1,17 @@
+[package]
+name = "ferropdf-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "High-fidelity asynchronous PDF rendering engine backed by PDFium."
+
+[dependencies]
+ferropdf-core = { path = "../ferropdf-core" }
+parking_lot.workspace = true
+pdfium-render.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

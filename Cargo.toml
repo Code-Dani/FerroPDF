@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ferropdf-core",
+    "crates/ferropdf-render",
+    "crates/ferropdf-struct",
+    "crates/ferropdf-cli",
+    "crates/ferropdf-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ferropdf/ferropdf"
+authors = ["FerroPDF Contributors"]
+
+[workspace.dependencies]
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+lopdf = "0.47"
+pdfium-render = "0.9"
+iced = { version = "0.14", features = ["image", "tokio", "wgpu", "tiny-skia"] }
+clap = { version = "4", features = ["derive"] }
+rfd = "0.18"
+parking_lot = "0.13"
+
+[workspace.lints.rust]
+deprecated = "deny"
+future_incompatible = "deny"
+nonstandard_style = "deny"
+rust_2018_idioms = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
