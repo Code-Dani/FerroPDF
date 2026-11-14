@@ -3,6 +3,32 @@
 Tutte le modifiche rilevanti a **FerroPDF** sono documentate in questo file.
 Il formato segue [Keep a Changelog](https://keepachangelog.com/it/1.1.0/) e il progetto adotta [Semantic Versioning](https://semver.org/) sincronizzato con Windows PE Assembly Versioning (`MAJOR.MINOR.PATCH.0`).
 
+## [1.2.0] - 2026-11-14
+
+### Aggiunto
+- **Evidenziazione Intelligente Ancorata al Testo (`snap_highlight_to_text`)**: trascinando con lo strumento `Evidenzia`, l'evidenziatore si aggancia con precisione ai singoli glifi e alle righe del PDF tramite PDFium (stile Google Chrome / Microsoft Edge) salvando `/QuadPoints` multi-riga reali.
+- **Rilevamento Automatico e Compilazione Moduli (`Compila Moduli`)**:
+  - Supporta sia **campi AcroForm nativi** (`/Widget` `/Tx` e `/Btn`) sia **rilevamento euristico in stile Apple Preview** su PDF piatti (linee di sottolineatura `____`, caselle rettangolari vuote e checkbox `☐` / `[ ]`).
+  - Sovrapposizione interattiva di `text_input` e checkbox direttamente sulle coordinate esatte del foglio PDF con salvataggio permanente nel file finale.
+- **Rendering Multi-Livello Zero-Flash**: separazione netta tra immagine base immutabile (`Layer 0`) e overlay trasparente/vettoriale (`Layer 1–2`) tramite `iced::widget::stack`, eliminando qualsiasi sfarfallio bianco o ricaricamento PDFium durante disegno e annotazione.
+
+### Rimosso
+- Rimossa l'opzione **Firma** (`AnnotationKind::Signature`) su richiesta utente.
+
+## [1.1.0] - 2026-11-14
+
+### Aggiunto
+- **Barra Strumenti a Comparsa `Annota / Firma` (`ferropdf-ui`)**:
+  - **Evidenziatore (`Highlight`)**: trascinamento interattivo sul testo con fusione *Multiply* (il testo nero sottostante rimane nitido al 100%) e salvataggio nel dizionario `/Annots` (`/Subtype /Highlight` + `/QuadPoints`) e content stream PDF.
+  - **Disegno a Mano Libera (`Penna / Ink`)**: tracciamento polilinea fluido a 60 FPS sulla pagina con spessore e colore personalizzabili (`Giallo`, `Rosso`, `Blu`, `Verde`, `Nero`) e salvataggio vettoriale nel content stream PDF.
+  - **Note Adesive (`StickyNote`)**: inserimento di badge e riquadri nota con testo personalizzato e dizionario standard `/Annots` (`/Subtype /Text`).
+  - **Aggiunta di Testo (`TextBox`)**: scrittura diretta di testo sulla pagina PDF con scelta colore e dimensione carattere (`8pt`–`42pt`, font Type1 `Helvetica`).
+  - **Firma Visiva e Calligrafica (`Signature`)**: supporto sia per firma disegnata a mano libera sia per timbro calligrafico (`Times-BoldItalic`) con nome del firmatario, riquadro di verifica e salvataggio permanente nel PDF.
+- **Undo / Redo Completo per Annotazioni (`ferropdf-core`)**:
+  - Nuovi comandi reversibili `AddAnnotationCommand` e `ClearPageAnnotationsCommand` integrati in `CommandHistory`.
+- **Salvataggio PDF Annotato (`ferropdf-struct`)**:
+  - Nuova API `apply_annotations_to_pdf` che incapsula lo stato grafico originale (`q ... Q`), registra i font standard Type1 (`Helvetica`, `Helvetica-Bold`, `Times-BoldItalic`) anche su dizionari `/Resources` indiretti e salva permanentemente tutte le annotazioni, i testi, le firme e le rotazioni.
+
 ## [1.0.0] - 2026-11-14
 
 ### Aggiunto

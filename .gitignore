@@ -2,11 +2,26 @@
 /target/
 **/*.rs.bk
 *.pdb
+*.d
+*.rlib
+*.rmeta
 
 # Note: Cargo.lock is intentionally tracked for binary/application reproducibility
 # (if publishing purely as libraries, you may uncomment Cargo.lock).
 
-# IDE & Editors
+# Compiled binaries, installers & release archives
+*.exe
+*.msi
+*.msix
+*.appx
+*.zip
+*.tar.gz
+*.sha256
+*.sha512
+/dist/
+/out/
+
+# IDE, Editors & local AI tool folders
 .vs/
 .idea/
 *.iml
@@ -18,6 +33,10 @@
 !.vscode/settings.json
 !.vscode/launch.json
 !.vscode/tasks.json
+.claude/
+.cursor/
+.codex/
+.gemini/
 
 # OS files
 .DS_Store
@@ -26,21 +45,34 @@ Desktop.ini
 ~$*
 
 # Native PDFium binaries & local downloads
-assets/bin/*.dll
-assets/bin/*.so
-assets/bin/*.dylib
+assets/bin/*
+!assets/bin/.gitkeep
 third_party/
 *.dll
 *.so
 *.dylib
 
-# Logs, temporary test outputs, release bundles & certificates
-/dist/
+# Certificates, private keys & environment secrets
 *.pfx
 *.p12
 *.cer
+*.crt
+*.pem
+*.key
+*.snk
+.env
+.env.*
+!.env.example
+
+# Logs, scratch & temporary test outputs
 *.log
 *.tmp
+*.bak
+*.orig
+*.swp
+*~
 tmp/
+temp/
+scratch_*
 samples/*.pdf
 !samples/minimal_sample.pdf

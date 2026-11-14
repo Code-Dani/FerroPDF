@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::annotation::{AnnotationKind, NormalizedPoint, PageAnnotation};
 use crate::error::CoreError;
 
 /// Intrinsic PDF page dimensions in typographic points (1 pt = 1/72 inch).
@@ -36,6 +38,8 @@ pub struct DocumentSession {
     pub metadata: DocumentMetadata,
     pub pages: Vec<PageDimension>,
     pub page_rotations: Vec<u16>,
+    pub annotations: Vec<PageAnnotation>,
+    pub form_values: HashMap<String, String>,
     pub current_page: usize,
     pub zoom: f32,
     pub view_mode: ViewMode,
@@ -60,6 +64,8 @@ impl DocumentSession {
             metadata,
             pages,
             page_rotations: vec![0; count],
+            annotations: Vec::new(),
+            form_values: HashMap::new(),
             current_page: 0,
             zoom: 1.0,
             view_mode: ViewMode::ContinuousScroll,
@@ -75,6 +81,80 @@ impl DocumentSession {
     #[must_use]
     pub fn page_rotation(&self, page_index: usize) -> Option<u16> {
         self.page_rotations.get(page_index).copied()
+    }
+
+    #[must_use]
+    pub fn annotations_for_page(&self, page_index: usize) -> Vec<PageAnnotation> {
+        self.annotations
+            .iter()
+            .filter(|a| a.page_index == page_index)
+            .cloned()
+            .collect()
+    }
+
+    pub fn set_form_value(&mut self, field_id: String, value: String) {
+        if value.is_empty() {
+            self.form_values.remove(&field_id);
+        } else {
+            self.form_values.insert(field_id, value);
+        }
+        self.is_dirty = !self.annotations.is_empty() || !self.form_values.is_empty();
+    }
+
+    pub fn add_annotation(&mut self, annotation: PageAnnotation) -> Result<(), CoreError> {
+        if annotation.page_index >= self.pages.len() {
+            return Err(CoreError::PageOutOfBounds {
+                index: annotation.page_index,
+                total: self.pages.len(),
+            });
+        }
+        self.annotations.push(annotation);
+        self.is_dirty = true;
+        Ok(())
+    }
+
+    pub fn remove_annotation_by_id(&mut self, id: u64) -> bool {
+        let before = self.annotations.len();
+        self.annotations.retain(|a| a.id != id);
+        let removed = self.annotations.len() != before;
+        if removed {
+            self.is_dirty = !self.annotations.is_empty() || !self.form_values.is_empty();
+        }
+        removed
+    }
+
+    pub fn update_annotation_text(&mut self, id: u64, new_text: String) -> bool {
+        for ann in &mut self.annotations {
+            if ann.id == id {
+                match &mut ann.kind {
+                    AnnotationKind::StickyNote { text, .. }
+                    | AnnotationKind::TextBox { text, .. } => {
+                        *text = new_text;
+                        self.is_dirty = true;
+                        return true;
+                    }
+                    AnnotationKind::Highlight { .. } | AnnotationKind::Ink { .. } => {}
+                }
+            }
+        }
+        false
+    }
+
+    pub fn move_annotation(&mut self, id: u64, new_pos: NormalizedPoint) -> bool {
+        for ann in &mut self.annotations {
+            if ann.id == id {
+                match &mut ann.kind {
+                    AnnotationKind::StickyNote { pos, .. }
+                    | AnnotationKind::TextBox { pos, .. } => {
+                        *pos = new_pos;
+                        self.is_dirty = true;
+                        return true;
+                    }
+                    AnnotationKind::Highlight { .. } | AnnotationKind::Ink { .. } => {}
+                }
+            }
+        }
+        false
     }
 
     pub fn set_current_page(&mut self, page_index: usize) -> Result<(), CoreError> {

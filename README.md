@@ -2,7 +2,7 @@
   <img src="assets/branding/banner.jpg" alt="FerroPDF Banner" width="100%" />
 
   <h1>FerroPDF</h1>
-  <p><strong>Editor e lettore PDF desktop open-source in Rust, veloce, pulito e robusto — ispirato ad Adobe Acrobat, senza AI.</strong></p>
+  <p><strong>Editor e lettore PDF desktop open-source in Rust, Document-First, veloce e 100% offline — senza AI.</strong></p>
 
   <p>
     <img alt="Rust" src="https://img.shields.io/badge/Rust-1.88%2B-orange?logo=rust" />
@@ -17,12 +17,12 @@
 
 ## Panoramica
 
-**FerroPDF** nasce con un obiettivo preciso: offrire un'alternativa **100% open-source, nativa e ad altissime prestazioni** ad Adobe Acrobat per la lettura, manipolazione, annotazione, compilazione moduli e firma di documenti PDF — **senza telemetria, senza abbonamenti e senza funzionalità di AI generativa**.
+**FerroPDF** nasce con un obiettivo preciso: offrire un lettore ed editor PDF **100% open-source, nativo e ad altissime prestazioni** per lettura, manipolazione pagine, annotazione e compilazione moduli — **senza telemetria, senza abbonamenti e senza funzionalità di AI generativa**.
 
-### Anteprima Interfaccia (Concept & UI Target)
+### Anteprima Interfaccia Reale (v1.2.0)
 
 <p align="center">
-  <img src="assets/screenshots/ui-concept.jpg" alt="FerroPDF UI Concept" width="90%" />
+  <img src="assets/screenshots/ui-preview.png" alt="FerroPDF Interfaccia Reale v1.2.0" width="90%" />
 </p>
 
 ---
@@ -31,13 +31,13 @@
 
 | Area | Funzionalità | Stato |
 | :--- | :--- | :---: |
-| **Rendering Fedele** | Motore **PDFium** con cache LRU thread-safe (`ferropdf-core`) per zoom e navigazione fluidi | ✅ Base pronta |
-| **GUI Nativa GPU** | Interfaccia **Iced 0.14** accelerata (`wgpu` + fallback software `tiny-skia`) | ✅ Shell iniziale |
-| **Organizzazione Pagine** | Ispezione metadati, Merge multi-PDF, Split/Estrazione, Rotazione permanente | ✅ Core & CLI |
-| **Undo / Redo** | Command pattern deterministico (`CommandHistory`) per ogni operazione | ✅ Core & UI |
-| **Annotazioni & Commenti** | Evidenziazione, sticky notes, ink, forme vettoriali, timbri, import/export XFDF | 🚧 M3 |
+| **Rendering Fedele** | Motore **PDFium** con cache LRU thread-safe (`ferropdf-core`) per zoom e navigazione fluidi | ✅ Disponibile |
+| **GUI Nativa GPU** | Interfaccia **Iced 0.14** (`wgpu` + fallback software `tiny-skia`) con layout Document-First (~95% pagina) | ✅ Disponibile |
+| **Organizzazione Pagine** | Ispezione metadati, Merge multi-PDF, Split/Estrazione, Rotazione permanente | ✅ Core, UI & CLI |
+| **Undo / Redo** | Command pattern deterministico (`CommandHistory`) per rotazioni e annotazioni | ✅ Disponibile |
+| **Annotazioni Zero-Flash** | Evidenziazione snappata sul testo (`/QuadPoints`), penna libera, note adesive e aggiunta testo | ✅ Disponibile |
+| **Compilazione Moduli** | AcroForm nativi + rilevamento automatico deterministico su PDF piatti (campi testo e checkbox) | ✅ Disponibile |
 | **Editing & Redaction** | Modifica blocchi testo/immagini + rimozione reale e irreversibile dallo stream PDF | 📋 M4 |
-| **Moduli & Firme Digitali** | AcroForm builder/filler + firme crittografiche **PAdES / PKCS#7** (`.p12`/`.pfx`) | 📋 M5 |
 | **Sicurezza & OCR Offline** | Cifratura AES-256, sanitize metadati, ottimizzatore, OCR deterministico offline | 📋 M6 |
 
 Consulta la roadmap dettagliata in [`docs/ROADMAP.md`](docs/ROADMAP.md).

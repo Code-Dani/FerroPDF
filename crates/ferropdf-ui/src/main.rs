@@ -1,18 +1,34 @@
-//! FerroPDF v1.0.0 desktop application built on Iced 0.14 (`wgpu` + `tiny-skia` fallback).
+//! FerroPDF v1.2.0 desktop application built on Iced 0.14 (`wgpu` + `tiny-skia` fallback).
 //!
-//! Designed with a document-first layout: the PDF canvas occupies almost the entire
-//! window, with a compact 44px top toolbar, collapsible search bar, and optional side panels.
+//! Designed with a document-first layout and a zero-flash layered page stack:
+//! immutable base page raster (Layer 0) + transparent ink/text-snapped highlight overlay (Layer 1)
+//! + crisp vector notes, text additions, and Apple-Preview-style interactive form fields (Layer 2).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod default_pdf;
+
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ferropdf_core::command::RotateViewCommand;
-use ferropdf_core::{CommandHistory, DocumentSession, PageCache, PageDimension, ViewMode};
-use ferropdf_render::PdfiumBackend;
-use ferropdf_struct::{create_sample_pdf, extract_pages, inspect_pdf, merge_pdfs, rotate_pages};
-use iced::widget::{button, column, container, image, row, scrollable, space, text, text_input};
+use ferropdf_core::command::{
+    AddAnnotationCommand, ClearPageAnnotationsCommand, RemoveAnnotationCommand, RotateViewCommand,
+};
+use ferropdf_core::{
+    AnnotationColor, AnnotationKind, CommandHistory, DetectedFormField, DocumentSession,
+    FormFieldKind, NormalizedPoint, NormalizedRect, PageAnnotation, PageCache, PageDimension,
+    RenderedBitmap, UserPreferences, ViewMode, render_annotations_overlay, snap_highlight_to_text,
+};
+use ferropdf_render::{PageStructureInfo, PdfiumBackend};
+use ferropdf_struct::{
+    apply_annotations_to_pdf, create_sample_pdf, extract_pages, inspect_pdf, merge_pdfs,
+    rotate_pages,
+};
+use iced::widget::{
+    button, column, container, image, mouse_area, pin, row, scrollable, space, stack, text,
+    text_input,
+};
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Shadow, Size, Task, Theme, Vector,
     window,
@@ -21,6 +37,10 @@ use iced::{
 /// Maximum number of pages rendered simultaneously in continuous scroll mode
 /// to keep responsiveness instantaneous on large documents.
 const MAX_CONTINUOUS_RENDER_PAGES: usize = 25;
+
+/// Pixel budget for the transparent annotation overlay so every frame stays below
+/// `iced_wgpu::image::cache::MAX_SYNC_SIZE` (2 MiB) and uploads synchronously at 60 FPS.
+const MAX_OVERLAY_PIXELS: f32 = 420_000.0;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -32,6 +52,7 @@ pub fn main() -> iced::Result {
     iced::application(FerroPdfApp::new, FerroPdfApp::update, FerroPdfApp::view)
         .title(FerroPdfApp::title)
         .theme(FerroPdfApp::theme)
+        .subscription(FerroPdfApp::subscription)
         .window(window::Settings {
             size: Size::new(1320.0, 880.0),
             icon: build_window_icon(),
@@ -41,16 +62,78 @@ pub fn main() -> iced::Result {
         .run()
 }
 
-struct RenderedPageItem {
-    page_index: usize,
-    handle: image::Handle,
-    display_width: f32,
+/// Interactive tool mode for the PDF viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ActiveTool {
+    #[default]
+    PanSelect,
+    Highlight,
+    Ink,
+    StickyNote,
+    TextBox,
+}
+
+impl ActiveTool {
+    const fn hint(self) -> &'static str {
+        match self {
+            Self::PanSelect => "Modalità lettura e compilazione moduli.",
+            Self::Highlight => {
+                "Evidenziatore intelligente: trascina sul testo per evidenziare riga per riga."
+            }
+            Self::Ink => "Penna a mano libera: tieni premuto e disegna direttamente sulla pagina.",
+            Self::StickyNote => {
+                "Nota adesiva: clicca sulla pagina per inserire una nota e scrivi direttamente dentro."
+            }
+            Self::TextBox => {
+                "Aggiungi testo: clicca sulla pagina e inizia a scrivere direttamente nel riquadro."
+            }
+        }
+    }
+}
+
+/// Tracks an active drag gesture on an annotation card or fillable form field.
+#[derive(Debug, Clone)]
+enum WidgetDragTarget {
+    MoveFormField {
+        field_id: String,
+        offset_x: f32,
+        offset_y: f32,
+    },
+    ResizeFormField {
+        field_id: String,
+    },
+    MoveAnnotation {
+        ann_id: u64,
+        offset_x: f32,
+        offset_y: f32,
+    },
 }
 
 #[derive(Debug, Clone)]
-struct SearchMatch {
+struct WidgetDrag {
     page_index: usize,
-    occurrences_on_page: usize,
+    target: WidgetDragTarget,
+}
+
+/// Tracks an in-progress drawing or highlight drag on a specific page.
+#[derive(Debug, Clone)]
+struct ActiveDrag {
+    page_index: usize,
+    start: NormalizedPoint,
+    current: NormalizedPoint,
+    points: Vec<NormalizedPoint>,
+}
+
+struct RenderedPageItem {
+    page_index: usize,
+    rotation_deg: u16,
+    base_bitmap: RenderedBitmap,
+    /// Immutable base handle per zoom/rotation — never replaced during drawing or highlighting.
+    base_handle: image::Handle,
+    /// Lightweight transparent overlay for ink strokes and text-snapped highlights.
+    overlay_handle: image::Handle,
+    display_width: f32,
+    display_height: f32,
 }
 
 struct FerroPdfApp {
@@ -58,15 +141,28 @@ struct FerroPdfApp {
     session: Option<DocumentSession>,
     history: CommandHistory,
     rendered_pages: Vec<RenderedPageItem>,
+    page_structures: HashMap<usize, PageStructureInfo>,
     thumbnails: Vec<(usize, image::Handle)>,
     status_message: String,
     show_pages_sidebar: bool,
     show_inspector: bool,
     show_search_bar: bool,
+    show_annot_bar: bool,
+    show_forms: bool,
+    active_tool: ActiveTool,
+    active_color: AnnotationColor,
+    text_font_size: f32,
+    last_cursor_norm: Option<(usize, NormalizedPoint)>,
+    active_drag: Option<ActiveDrag>,
+    active_widget_drag: Option<WidgetDrag>,
+    next_annotation_id: u64,
     search_query: String,
-    search_matches: Vec<SearchMatch>,
+    search_page_rects: HashMap<usize, Vec<Vec<NormalizedRect>>>,
+    search_occurrences: Vec<(usize, usize)>,
     active_match_idx: usize,
     next_doc_id: u64,
+    preferences: UserPreferences,
+    is_default_pdf_app: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +170,8 @@ enum Message {
     OpenFileDialog,
     CreateAndOpenSample,
     FileSelected(Option<PathBuf>),
+    SetDefaultPdfApp,
+    RefreshDefaultPdfStatus,
     PrevPage,
     NextPage,
     SelectPage(usize),
@@ -88,6 +186,26 @@ enum Message {
     TogglePagesSidebar,
     ToggleInspector,
     ToggleSearchBar,
+    ToggleAnnotBar,
+    ToggleFormsMode,
+    SelectTool(ActiveTool),
+    SelectColor(AnnotationColor),
+    FontSizeSmaller,
+    FontSizeLarger,
+    ClearPageAnnotations,
+    AnnotationTextChanged(u64, String),
+    RemoveSingleAnnotation(u64, usize),
+    StartMoveAnnotation(usize, u64),
+    StartMoveFormField(usize, String),
+    StartResizeFormField(usize, String),
+    EndWidgetDrag,
+    FormFieldChanged(String, String),
+    FormCheckboxToggled(String),
+    PageCursorMoved(usize, f32, f32),
+    PageMouseDown(usize),
+    PageMouseUp(usize),
+    SaveAnnotatedPdf,
+    SaveAnnotatedDestinationChosen(Option<PathBuf>),
     SearchQueryChanged(String),
     ExecuteSearch,
     NextSearchMatch,
@@ -102,6 +220,8 @@ enum Message {
 
 impl FerroPdfApp {
     fn new() -> (Self, Task<Message>) {
+        let preferences = UserPreferences::load_default();
+        let is_default_pdf_app = default_pdf::is_default_pdf_reader();
         let cache = Arc::new(PageCache::new(256 * 1024 * 1024));
         let backend = PdfiumBackend::bind_default(cache).ok();
         let status_message = if backend.is_some() {
@@ -110,23 +230,43 @@ impl FerroPdfApp {
             "PDFium non rilevato: posiziona pdfium.dll in assets/bin/.".to_owned()
         };
 
+        let startup_task = std::env::args_os()
+            .nth(1)
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .map(|p| Task::done(Message::FileSelected(Some(p))))
+            .unwrap_or_else(Task::none);
+
         (
             Self {
                 backend,
                 session: None,
                 history: CommandHistory::new(),
                 rendered_pages: Vec::new(),
+                page_structures: HashMap::new(),
                 thumbnails: Vec::new(),
                 status_message,
-                show_pages_sidebar: false,
-                show_inspector: false,
+                show_pages_sidebar: preferences.show_pages_sidebar,
+                show_inspector: preferences.show_inspector,
                 show_search_bar: false,
+                show_annot_bar: false,
+                show_forms: true,
+                active_tool: ActiveTool::PanSelect,
+                active_color: AnnotationColor::Yellow,
+                text_font_size: 14.0,
+                last_cursor_norm: None,
+                active_drag: None,
+                active_widget_drag: None,
+                next_annotation_id: 1,
                 search_query: String::new(),
-                search_matches: Vec::new(),
+                search_page_rects: HashMap::new(),
+                search_occurrences: Vec::new(),
                 active_match_idx: 0,
                 next_doc_id: 1,
+                preferences,
+                is_default_pdf_app,
             },
-            Task::none(),
+            startup_task,
         )
     }
 
@@ -138,7 +278,8 @@ impl FerroPdfApp {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("Documento");
-                format!("{name} — FerroPDF v{APP_VERSION}")
+                let dirty_mark = if s.is_dirty { " *" } else { "" };
+                format!("{name}{dirty_mark} — FerroPDF v{APP_VERSION}")
             }
             None => format!("FerroPDF v{APP_VERSION}"),
         }
@@ -146,6 +287,29 @@ impl FerroPdfApp {
 
     fn theme(&self) -> Theme {
         Theme::Dark
+    }
+
+    fn subscription(&self) -> iced::Subscription<Message> {
+        let needs_drag = self.active_drag.is_some() || self.active_widget_drag.is_some();
+        let needs_focus = !self.is_default_pdf_app;
+        match (needs_drag, needs_focus) {
+            (true, _) => iced::event::listen_with(|event, _status, _window| match event {
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )) => Some(Message::EndWidgetDrag),
+                iced::Event::Window(window::Event::Focused) => {
+                    Some(Message::RefreshDefaultPdfStatus)
+                }
+                _ => None,
+            }),
+            (false, true) => iced::event::listen_with(|event, _status, _window| match event {
+                iced::Event::Window(window::Event::Focused) => {
+                    Some(Message::RefreshDefaultPdfStatus)
+                }
+                _ => None,
+            }),
+            (false, false) => iced::Subscription::none(),
+        }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -178,6 +342,28 @@ impl FerroPdfApp {
                 self.load_document(path);
             }
             Message::FileSelected(None) => {}
+            Message::SetDefaultPdfApp => match default_pdf::register_and_open_default_apps() {
+                Ok(true) => {
+                    self.is_default_pdf_app = true;
+                    self.status_message = "FerroPDF è già il lettore PDF predefinito.".to_owned();
+                }
+                Ok(false) => {
+                    self.status_message =
+                        "FerroPDF registrato: seleziona FerroPDF per i file .pdf nelle Impostazioni appena aperte."
+                            .to_owned();
+                }
+                Err(err) => {
+                    self.status_message = err;
+                }
+            },
+            Message::RefreshDefaultPdfStatus => {
+                let now_default = default_pdf::is_default_pdf_reader();
+                if now_default && !self.is_default_pdf_app {
+                    self.is_default_pdf_app = true;
+                    self.status_message =
+                        "FerroPDF impostato come lettore PDF predefinito!".to_owned();
+                }
+            }
             Message::PrevPage => {
                 if let Some(session) = &mut self.session
                     && session.current_page > 0
@@ -185,6 +371,7 @@ impl FerroPdfApp {
                     let prev = session.current_page - 1;
                     let _ = session.set_current_page(prev);
                     self.refresh_active_render();
+                    return self.scroll_to_page_offset(prev, None);
                 }
             }
             Message::NextPage => {
@@ -194,6 +381,7 @@ impl FerroPdfApp {
                     let next = session.current_page + 1;
                     let _ = session.set_current_page(next);
                     self.refresh_active_render();
+                    return self.scroll_to_page_offset(next, None);
                 }
             }
             Message::SelectPage(idx) => {
@@ -201,6 +389,7 @@ impl FerroPdfApp {
                     && session.set_current_page(idx).is_ok()
                 {
                     self.refresh_active_render();
+                    return self.scroll_to_page_offset(idx, None);
                 }
             }
             Message::CycleViewMode => {
@@ -210,6 +399,8 @@ impl FerroPdfApp {
                         ViewMode::TwoPage => ViewMode::SinglePage,
                         ViewMode::SinglePage => ViewMode::ContinuousScroll,
                     };
+                    self.preferences.view_mode = session.view_mode;
+                    self.save_preferences();
                     self.refresh_active_render();
                 }
             }
@@ -217,6 +408,8 @@ impl FerroPdfApp {
                 if let Some(session) = &mut self.session {
                     let next = (session.zoom * 1.2).min(DocumentSession::MAX_ZOOM);
                     let _ = session.set_zoom(next);
+                    self.preferences.zoom = session.zoom;
+                    self.save_preferences();
                     self.refresh_active_render();
                 }
             }
@@ -224,12 +417,16 @@ impl FerroPdfApp {
                 if let Some(session) = &mut self.session {
                     let next = (session.zoom / 1.2).max(DocumentSession::MIN_ZOOM);
                     let _ = session.set_zoom(next);
+                    self.preferences.zoom = session.zoom;
+                    self.save_preferences();
                     self.refresh_active_render();
                 }
             }
             Message::ZoomReset => {
                 if let Some(session) = &mut self.session {
                     let _ = session.set_zoom(1.0);
+                    self.preferences.zoom = session.zoom;
+                    self.save_preferences();
                     self.refresh_active_render();
                 }
             }
@@ -240,7 +437,7 @@ impl FerroPdfApp {
                     && let Ok(true) = self.history.undo(session)
                 {
                     self.status_message = "Operazione annullata.".to_owned();
-                    self.refresh_active_render();
+                    self.rebuild_all_overlays();
                 }
             }
             Message::Redo => {
@@ -248,49 +445,350 @@ impl FerroPdfApp {
                     && let Ok(true) = self.history.redo(session)
                 {
                     self.status_message = "Operazione ripristinata.".to_owned();
-                    self.refresh_active_render();
+                    self.rebuild_all_overlays();
                 }
             }
             Message::TogglePagesSidebar => {
                 self.show_pages_sidebar = !self.show_pages_sidebar;
+                self.preferences.show_pages_sidebar = self.show_pages_sidebar;
+                self.save_preferences();
                 if self.show_pages_sidebar && self.thumbnails.is_empty() {
                     self.refresh_thumbnails();
                 }
             }
             Message::ToggleInspector => {
                 self.show_inspector = !self.show_inspector;
+                self.preferences.show_inspector = self.show_inspector;
+                self.save_preferences();
             }
             Message::ToggleSearchBar => {
                 self.show_search_bar = !self.show_search_bar;
-            }
-            Message::SearchQueryChanged(q) => {
-                self.search_query = q;
-            }
-            Message::ExecuteSearch => {
-                self.run_search();
-            }
-            Message::NextSearchMatch => {
-                if !self.search_matches.is_empty() {
-                    self.active_match_idx = (self.active_match_idx + 1) % self.search_matches.len();
-                    let target_page = self.search_matches[self.active_match_idx].page_index;
-                    if let Some(session) = &mut self.session {
-                        let _ = session.set_current_page(target_page);
-                    }
-                    self.refresh_active_render();
+                if !self.show_search_bar && !self.search_page_rects.is_empty() {
+                    self.search_page_rects.clear();
+                    self.search_occurrences.clear();
+                    self.active_match_idx = 0;
+                    self.rebuild_all_overlays();
                 }
             }
+            Message::ToggleAnnotBar => {
+                self.show_annot_bar = !self.show_annot_bar;
+                if !self.show_annot_bar {
+                    self.active_tool = ActiveTool::PanSelect;
+                    self.active_drag = None;
+                    self.active_widget_drag = None;
+                } else if self.active_tool == ActiveTool::PanSelect {
+                    self.active_tool = ActiveTool::Highlight;
+                }
+                self.status_message = self.active_tool.hint().to_owned();
+            }
+            Message::ToggleFormsMode => {
+                self.show_forms = !self.show_forms;
+                if self.show_forms {
+                    self.active_tool = ActiveTool::PanSelect;
+                    self.active_drag = None;
+                    let total_fields: usize = self
+                        .rendered_pages
+                        .iter()
+                        .filter_map(|p| self.page_structures.get(&p.page_index))
+                        .map(|s| s.form_fields.len())
+                        .sum();
+                    self.status_message = if total_fields > 0 {
+                        format!(
+                            "Rilevati {total_fields} campi modulo compilabili: clicca su una casella blu per scrivere."
+                        )
+                    } else {
+                        "Nessun campo modulo rilevato nelle pagine visibili.".to_owned()
+                    };
+                } else {
+                    self.status_message = "Modalità compilazione moduli chiusa.".to_owned();
+                }
+            }
+            Message::SelectTool(tool) => {
+                self.active_tool = tool;
+                self.active_drag = None;
+                self.active_widget_drag = None;
+                match tool {
+                    ActiveTool::Highlight | ActiveTool::StickyNote => {
+                        if self.active_color == AnnotationColor::Black {
+                            self.active_color = AnnotationColor::Yellow;
+                        }
+                    }
+                    ActiveTool::Ink => {
+                        if self.active_color == AnnotationColor::Yellow {
+                            self.active_color = AnnotationColor::Red;
+                        }
+                    }
+                    ActiveTool::TextBox => {
+                        self.active_color = AnnotationColor::Black;
+                    }
+                    ActiveTool::PanSelect => {}
+                }
+                self.status_message = tool.hint().to_owned();
+            }
+            Message::SelectColor(color) => {
+                self.active_color = color;
+            }
+            Message::FontSizeSmaller => {
+                self.text_font_size = (self.text_font_size - 2.0).max(8.0);
+            }
+            Message::FontSizeLarger => {
+                self.text_font_size = (self.text_font_size + 2.0).min(42.0);
+            }
+            Message::ClearPageAnnotations => {
+                if let Some(session) = &mut self.session {
+                    let page_idx = session.current_page;
+                    if session.annotations_for_page(page_idx).is_empty() {
+                        self.status_message =
+                            format!("Nessuna annotazione presente a pagina {}.", page_idx + 1);
+                    } else {
+                        let cmd = Box::new(ClearPageAnnotationsCommand::new(page_idx));
+                        if self.history.apply(cmd, session).is_ok() {
+                            self.status_message =
+                                format!("Annotazioni rimosse da pagina {}.", page_idx + 1);
+                            self.rebuild_page_overlay(page_idx, None);
+                        }
+                    }
+                }
+            }
+            Message::AnnotationTextChanged(ann_id, val) => {
+                if let Some(session) = &mut self.session {
+                    session.update_annotation_text(ann_id, val);
+                }
+            }
+            Message::RemoveSingleAnnotation(ann_id, page_idx) => {
+                if let Some(session) = &mut self.session {
+                    let cmd = Box::new(RemoveAnnotationCommand::new(ann_id));
+                    if self.history.apply(cmd, session).is_ok() {
+                        self.status_message =
+                            "Elemento rimosso (puoi ripristinarlo con ↶ Annulla).".to_owned();
+                        self.rebuild_page_overlay(page_idx, None);
+                    }
+                }
+            }
+            Message::StartMoveAnnotation(page_index, ann_id) => {
+                let rot = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.page_rotation(page_index))
+                    .unwrap_or(0);
+                let ann_pos = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.annotations.iter().find(|a| a.id == ann_id))
+                    .and_then(|a| match a.kind {
+                        AnnotationKind::StickyNote { pos, .. }
+                        | AnnotationKind::TextBox { pos, .. } => Some(rotate_point(pos, rot)),
+                        AnnotationKind::Highlight { .. } | AnnotationKind::Ink { .. } => None,
+                    });
+                if let Some(vp_pos) = ann_pos {
+                    let cursor = self
+                        .last_cursor_norm
+                        .filter(|(p, _)| *p == page_index)
+                        .map(|(_, c)| c)
+                        .unwrap_or(vp_pos);
+                    self.active_drag = None;
+                    self.active_widget_drag = Some(WidgetDrag {
+                        page_index,
+                        target: WidgetDragTarget::MoveAnnotation {
+                            ann_id,
+                            offset_x: (cursor.x - vp_pos.x).clamp(-0.25, 0.25),
+                            offset_y: (cursor.y - vp_pos.y).clamp(-0.25, 0.25),
+                        },
+                    });
+                }
+            }
+            Message::StartMoveFormField(page_index, field_id) => {
+                let rot = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.page_rotation(page_index))
+                    .unwrap_or(0);
+                let field_vr = self
+                    .page_structures
+                    .get(&page_index)
+                    .and_then(|s| s.form_fields.iter().find(|f| f.id == field_id))
+                    .map(|f| rotate_rect(f.rect, rot));
+                if let Some(vr) = field_vr {
+                    let cursor = self
+                        .last_cursor_norm
+                        .filter(|(p, _)| *p == page_index)
+                        .map(|(_, c)| c)
+                        .unwrap_or(NormalizedPoint::clamped(vr.x0, vr.y0));
+                    self.active_drag = None;
+                    self.active_widget_drag = Some(WidgetDrag {
+                        page_index,
+                        target: WidgetDragTarget::MoveFormField {
+                            field_id,
+                            offset_x: (cursor.x - vr.x0).clamp(-0.15, vr.width() + 0.05),
+                            offset_y: (cursor.y - vr.y0).clamp(-0.08, vr.height() + 0.05),
+                        },
+                    });
+                }
+            }
+            Message::StartResizeFormField(page_index, field_id) => {
+                self.active_drag = None;
+                self.active_widget_drag = Some(WidgetDrag {
+                    page_index,
+                    target: WidgetDragTarget::ResizeFormField { field_id },
+                });
+            }
+            Message::EndWidgetDrag => {
+                if self.active_widget_drag.take().is_some() {
+                    self.status_message = "Posizione campo aggiornata.".to_owned();
+                } else if let Some(drag) = self.active_drag.take() {
+                    return self.commit_drag_annotation(drag);
+                }
+            }
+            Message::FormFieldChanged(field_id, val) => {
+                if let Some(session) = &mut self.session {
+                    session.set_form_value(field_id, val);
+                }
+            }
+            Message::FormCheckboxToggled(field_id) => {
+                if let Some(session) = &mut self.session {
+                    let next = match session.form_values.get(&field_id).map(String::as_str) {
+                        Some("true" | "Yes" | "1" | "X") => String::new(),
+                        _ => "true".to_owned(),
+                    };
+                    session.set_form_value(field_id, next);
+                }
+            }
+            Message::PageCursorMoved(page_index, norm_x, norm_y) => {
+                let pt = NormalizedPoint::clamped(norm_x, norm_y);
+                self.last_cursor_norm = Some((page_index, pt));
+                if let Some(wdrag) = self.active_widget_drag.clone()
+                    && wdrag.page_index == page_index
+                {
+                    self.apply_widget_drag(page_index, &wdrag.target, pt);
+                } else if let Some(drag) = &mut self.active_drag
+                    && drag.page_index == page_index
+                {
+                    drag.current = pt;
+                    if let Some(last) = drag.points.last() {
+                        let dist = (pt.x - last.x).hypot(pt.y - last.y);
+                        if dist >= 0.0012 {
+                            drag.points.push(pt);
+                        }
+                    } else {
+                        drag.points.push(pt);
+                    }
+                    self.update_live_drag_preview(page_index);
+                }
+            }
+            Message::PageMouseDown(page_index) => {
+                if self.active_widget_drag.is_some() || self.active_tool == ActiveTool::PanSelect {
+                    return Task::none();
+                }
+                let start_pt = self
+                    .last_cursor_norm
+                    .filter(|(idx, _)| *idx == page_index)
+                    .map(|(_, p)| p)
+                    .unwrap_or(NormalizedPoint::clamped(0.25, 0.25));
+
+                self.active_drag = Some(ActiveDrag {
+                    page_index,
+                    start: start_pt,
+                    current: start_pt,
+                    points: vec![start_pt],
+                });
+                self.update_live_drag_preview(page_index);
+            }
+            Message::PageMouseUp(page_index) => {
+                if let Some(wdrag) = self.active_widget_drag.take()
+                    && wdrag.page_index == page_index
+                {
+                    self.status_message = "Posizione campo aggiornata.".to_owned();
+                    return Task::none();
+                }
+                let Some(drag) = self.active_drag.take() else {
+                    return Task::none();
+                };
+                if drag.page_index != page_index {
+                    return Task::none();
+                }
+                return self.commit_drag_annotation(drag);
+            }
+            Message::SaveAnnotatedPdf => {
+                let Some(session) = &self.session else {
+                    return Task::none();
+                };
+                let stem = session
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("documento");
+                let suggested = format!("{stem}_compilato.pdf");
+                return Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Salva PDF Annotato / Compilato")
+                            .set_file_name(suggested)
+                            .add_filter("Documento PDF", &["pdf"])
+                            .save_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    Message::SaveAnnotatedDestinationChosen,
+                );
+            }
+            Message::SaveAnnotatedDestinationChosen(Some(out_path)) => {
+                if let Some(session) = &mut self.session {
+                    let mut filled_forms: Vec<(DetectedFormField, String)> = Vec::new();
+                    for structure in self.page_structures.values() {
+                        for field in &structure.form_fields {
+                            if let Some(val) = session.form_values.get(&field.id)
+                                && !val.trim().is_empty()
+                            {
+                                filled_forms.push((field.clone(), val.clone()));
+                            }
+                        }
+                    }
+
+                    match apply_annotations_to_pdf(
+                        &session.path,
+                        &out_path,
+                        &session.annotations,
+                        &filled_forms,
+                        &session.page_rotations,
+                    ) {
+                        Ok(count) => {
+                            session.is_dirty = false;
+                            self.status_message = format!(
+                                "PDF salvato con successo ({count} elementi applicati): {}",
+                                out_path.display()
+                            );
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Errore salvataggio PDF: {err}");
+                        }
+                    }
+                }
+            }
+            Message::SaveAnnotatedDestinationChosen(None) => {}
+            Message::SearchQueryChanged(q) => {
+                let cleared = q.trim().is_empty() && !self.search_page_rects.is_empty();
+                self.search_query = q;
+                if cleared {
+                    self.search_page_rects.clear();
+                    self.search_occurrences.clear();
+                    self.active_match_idx = 0;
+                    self.rebuild_all_overlays();
+                }
+            }
+            Message::ExecuteSearch => {
+                return self.run_search();
+            }
+            Message::NextSearchMatch => {
+                return self.jump_to_search_match(self.active_match_idx.saturating_add(1));
+            }
             Message::PrevSearchMatch => {
-                if !self.search_matches.is_empty() {
-                    self.active_match_idx = if self.active_match_idx == 0 {
-                        self.search_matches.len() - 1
+                if !self.search_occurrences.is_empty() {
+                    let prev_idx = if self.active_match_idx == 0 {
+                        self.search_occurrences.len() - 1
                     } else {
                         self.active_match_idx - 1
                     };
-                    let target_page = self.search_matches[self.active_match_idx].page_index;
-                    if let Some(session) = &mut self.session {
-                        let _ = session.set_current_page(target_page);
-                    }
-                    self.refresh_active_render();
+                    return self.jump_to_search_match(prev_idx);
                 }
             }
             Message::ExtractCurrentPage => {
@@ -410,44 +908,403 @@ impl FerroPdfApp {
         Task::none()
     }
 
-    fn run_search(&mut self) {
-        self.search_matches.clear();
-        self.active_match_idx = 0;
+    fn build_preview_kind(&self, drag: &ActiveDrag) -> Option<AnnotationKind> {
+        let glyphs = self
+            .page_structures
+            .get(&drag.page_index)
+            .map(|s| s.glyphs.as_slice())
+            .unwrap_or(&[]);
 
-        let needle = self.search_query.trim().to_lowercase();
-        if needle.is_empty() {
-            return;
+        match self.active_tool {
+            ActiveTool::PanSelect => None,
+            ActiveTool::Highlight => {
+                let rects = snap_highlight_to_text(glyphs, drag.start, drag.current);
+                if rects.is_empty() {
+                    None
+                } else {
+                    Some(AnnotationKind::Highlight {
+                        rects,
+                        color: self.active_color,
+                    })
+                }
+            }
+            ActiveTool::Ink => Some(AnnotationKind::Ink {
+                points: drag.points.clone(),
+                color: self.active_color,
+                thickness_pt: 2.2,
+            }),
+            ActiveTool::StickyNote => Some(AnnotationKind::StickyNote {
+                pos: drag.current,
+                text: String::new(),
+                color: self.active_color,
+            }),
+            ActiveTool::TextBox => Some(AnnotationKind::TextBox {
+                pos: drag.current,
+                text: String::new(),
+                font_size_pt: self.text_font_size,
+                color: self.active_color,
+            }),
         }
+    }
 
-        let (Some(session), Some(backend)) = (&mut self.session, &self.backend) else {
+    fn update_live_drag_preview(&mut self, page_index: usize) {
+        let rot = self
+            .session
+            .as_ref()
+            .and_then(|s| s.page_rotation(page_index))
+            .unwrap_or(0);
+        let preview_kind = self.active_drag.as_ref().and_then(|d| {
+            let doc_drag = ActiveDrag {
+                page_index: d.page_index,
+                start: unrotate_point(d.start, rot),
+                current: unrotate_point(d.current, rot),
+                points: d.points.iter().map(|&p| unrotate_point(p, rot)).collect(),
+            };
+            self.build_preview_kind(&doc_drag)
+        });
+        self.rebuild_page_overlay(page_index, preview_kind.as_ref());
+    }
+
+    fn rebuild_page_overlay(&mut self, page_index: usize, live_preview: Option<&AnnotationKind>) {
+        let Some(session) = &self.session else {
             return;
         };
+        let page_annots = session.annotations_for_page(page_index);
 
-        let mut total_hits = 0_usize;
-        for idx in 0..session.page_count() {
-            if let Ok(page_text) = backend.extract_page_text(&session.path, idx) {
-                let count = page_text.to_lowercase().matches(&needle).count();
-                if count > 0 {
-                    total_hits += count;
-                    self.search_matches.push(SearchMatch {
-                        page_index: idx,
-                        occurrences_on_page: count,
-                    });
+        if let Some(item) = self
+            .rendered_pages
+            .iter_mut()
+            .find(|i| i.page_index == page_index)
+        {
+            let rot = item.rotation_deg;
+            let mapped_annots: Vec<PageAnnotation> = page_annots
+                .iter()
+                .map(|a| PageAnnotation {
+                    id: a.id,
+                    page_index: a.page_index,
+                    kind: map_kind_for_rotation(&a.kind, rot),
+                })
+                .collect();
+            let preview_rot = live_preview.map(|k| map_kind_for_rotation(k, rot));
+
+            let (ov_w, ov_h) = overlay_dimensions(&item.base_bitmap);
+            let search_hl = collect_search_highlights_for_page(
+                &self.search_page_rects,
+                &self.search_occurrences,
+                self.active_match_idx,
+                page_index,
+                rot,
+            );
+            let overlay_bm = render_annotations_overlay(
+                &item.base_bitmap,
+                ov_w,
+                ov_h,
+                &mapped_annots,
+                preview_rot.as_ref(),
+                &search_hl,
+            );
+            item.overlay_handle = image::Handle::from_rgba(
+                overlay_bm.width,
+                overlay_bm.height,
+                overlay_bm.rgba.as_ref().clone(),
+            );
+        }
+    }
+
+    fn rebuild_all_overlays(&mut self) {
+        let page_indices: Vec<usize> = self.rendered_pages.iter().map(|i| i.page_index).collect();
+        for page_idx in page_indices {
+            self.rebuild_page_overlay(page_idx, None);
+        }
+    }
+
+    fn apply_widget_drag(
+        &mut self,
+        page_index: usize,
+        target: &WidgetDragTarget,
+        vp: NormalizedPoint,
+    ) {
+        let rot = self
+            .session
+            .as_ref()
+            .and_then(|s| s.page_rotation(page_index))
+            .unwrap_or(0);
+
+        match target {
+            WidgetDragTarget::MoveFormField {
+                field_id,
+                offset_x,
+                offset_y,
+            } => {
+                if let Some(structure) = self.page_structures.get_mut(&page_index)
+                    && let Some(field) =
+                        structure.form_fields.iter_mut().find(|f| f.id == *field_id)
+                {
+                    let vr = rotate_rect(field.rect, rot);
+                    let fw = vr.width().max(0.015);
+                    let fh = vr.height().max(0.012);
+                    let nx0 = (vp.x - offset_x).clamp(0.0, (1.0 - fw).max(0.0));
+                    let ny0 = (vp.y - offset_y).clamp(0.0, (1.0 - fh).max(0.0));
+                    let new_vr = NormalizedRect::new(nx0, ny0, nx0 + fw, ny0 + fh);
+                    field.rect = unrotate_rect(new_vr, rot);
+                }
+            }
+            WidgetDragTarget::ResizeFormField { field_id } => {
+                if let Some(structure) = self.page_structures.get_mut(&page_index)
+                    && let Some(field) =
+                        structure.form_fields.iter_mut().find(|f| f.id == *field_id)
+                {
+                    let vr = rotate_rect(field.rect, rot);
+                    let nx1 = vp.x.clamp((vr.x0 + 0.025).min(1.0), 1.0);
+                    let ny1 = vp.y.clamp((vr.y0 + 0.014).min(1.0), 1.0);
+                    let new_vr = NormalizedRect::new(vr.x0, vr.y0, nx1, ny1);
+                    field.rect = unrotate_rect(new_vr, rot);
+                }
+            }
+            WidgetDragTarget::MoveAnnotation {
+                ann_id,
+                offset_x,
+                offset_y,
+            } => {
+                if let Some(session) = &mut self.session {
+                    let moved_vp = NormalizedPoint::clamped(vp.x - offset_x, vp.y - offset_y);
+                    let doc_pt = unrotate_point(moved_vp, rot);
+                    session.move_annotation(*ann_id, doc_pt);
                 }
             }
         }
+    }
 
-        if let Some(first) = self.search_matches.first() {
-            let target = first.page_index;
-            let _ = session.set_current_page(target);
-            self.status_message = format!(
-                "Trovate {total_hits} occorrenze in {} pagine.",
-                self.search_matches.len()
-            );
+    fn commit_drag_annotation(&mut self, drag: ActiveDrag) -> Task<Message> {
+        let rot = self
+            .session
+            .as_ref()
+            .and_then(|s| s.page_rotation(drag.page_index))
+            .unwrap_or(0);
+
+        // Convert view-space drag coordinates back to unrotated page coordinates if rotated.
+        let doc_drag = ActiveDrag {
+            page_index: drag.page_index,
+            start: unrotate_point(drag.start, rot),
+            current: unrotate_point(drag.current, rot),
+            points: drag
+                .points
+                .iter()
+                .map(|&p| unrotate_point(p, rot))
+                .collect(),
+        };
+
+        let Some(kind) = self.build_preview_kind(&doc_drag) else {
+            self.rebuild_page_overlay(drag.page_index, None);
+            return Task::none();
+        };
+        let is_inline_editable = matches!(
+            kind,
+            AnnotationKind::StickyNote { .. } | AnnotationKind::TextBox { .. }
+        );
+        let Some(session) = &mut self.session else {
+            return Task::none();
+        };
+
+        let id = self.next_annotation_id;
+        self.next_annotation_id += 1;
+        let page_idx = drag.page_index;
+
+        let annotation = PageAnnotation {
+            id,
+            page_index: page_idx,
+            kind,
+        };
+
+        let cmd = Box::new(AddAnnotationCommand { annotation });
+        match self.history.apply(cmd, session) {
+            Ok(()) => {
+                let tool_name = match self.active_tool {
+                    ActiveTool::Highlight => "Evidenziatura applicata sul testo",
+                    ActiveTool::Ink => "Tratto aggiunto",
+                    ActiveTool::StickyNote => {
+                        "Nota inserita: scrivi direttamente dentro la nota (modalità Scorri riattivata)"
+                    }
+                    ActiveTool::TextBox => {
+                        "Riquadro testo inserito: inizia a scrivere (modalità Scorri riattivata)"
+                    }
+                    ActiveTool::PanSelect => "Annotazione aggiunta",
+                };
+                self.status_message = format!(
+                    "{tool_name} (pag. {}). Clicca 'Salva PDF' per salvare.",
+                    page_idx + 1
+                );
+                // Zero-flash: update ONLY the transparent overlay layer without re-rendering base PDF!
+                self.rebuild_page_overlay(page_idx, None);
+                if is_inline_editable {
+                    self.active_tool = ActiveTool::PanSelect;
+                    return iced::widget::operation::focus(annot_input_id(id));
+                }
+            }
+            Err(err) => {
+                self.status_message = format!("Errore applicazione annotazione: {err}");
+            }
+        }
+        Task::none()
+    }
+
+    fn ensure_page_structure(&mut self, page_idx: usize) {
+        if self.page_structures.contains_key(&page_idx) {
+            return;
+        }
+        if self.page_structures.len() >= 48 {
+            let visible: Vec<usize> = self.rendered_pages.iter().map(|p| p.page_index).collect();
+            self.page_structures
+                .retain(|k, _| *k == page_idx || visible.contains(k));
+        }
+        let (Some(session), Some(backend)) = (&mut self.session, &self.backend) else {
+            return;
+        };
+        if let Ok(structure) = backend.extract_page_structure(&session.path, page_idx) {
+            for field in &structure.form_fields {
+                if !field.initial_value.is_empty() && !session.form_values.contains_key(&field.id) {
+                    session
+                        .form_values
+                        .insert(field.id.clone(), field.initial_value.clone());
+                }
+            }
+            self.page_structures.insert(page_idx, structure);
+        }
+    }
+
+    fn save_preferences(&self) {
+        let _ = self.preferences.save_default();
+    }
+
+    fn active_match_focus_y(&self, page_index: usize) -> Option<f32> {
+        let (_, occ_idx) = self
+            .search_occurrences
+            .get(self.active_match_idx)
+            .copied()?;
+        let rects = self.search_page_rects.get(&page_index)?.get(occ_idx)?;
+        let first_rect = rects.first()?;
+        let rot = self
+            .session
+            .as_ref()
+            .and_then(|s| s.page_rotation(page_index))
+            .unwrap_or(0);
+        Some(rotate_rect(*first_rect, rot).y0)
+    }
+
+    fn scroll_to_page_offset(
+        &self,
+        target_page: usize,
+        focus_norm_y: Option<f32>,
+    ) -> Task<Message> {
+        let Some(session) = &self.session else {
+            return Task::none();
+        };
+        let chunk_size = if session.view_mode == ViewMode::TwoPage {
+            2
+        } else {
+            1
+        };
+
+        let mut y = 24.0_f32;
+        for row_items in self.rendered_pages.chunks(chunk_size) {
+            if let Some(target_item) = row_items.iter().find(|i| i.page_index == target_page) {
+                let inner_y = focus_norm_y
+                    .map(|ny| (ny.clamp(0.0, 1.0) * target_item.display_height - 90.0).max(0.0))
+                    .unwrap_or(0.0);
+                let scroll_y =
+                    (y + inner_y - if focus_norm_y.is_none() { 12.0 } else { 0.0 }).max(0.0);
+                return iced::widget::operation::scroll_to(
+                    workspace_scroll_id(),
+                    iced::widget::operation::AbsoluteOffset {
+                        x: None,
+                        y: Some(scroll_y),
+                    },
+                );
+            }
+            let row_h = row_items
+                .iter()
+                .map(|i| i.display_height)
+                .fold(0.0_f32, f32::max)
+                + 25.0;
+            y += row_h + 22.0;
+        }
+        Task::none()
+    }
+
+    fn jump_to_search_match(&mut self, idx: usize) -> Task<Message> {
+        if self.search_occurrences.is_empty() {
+            return Task::none();
+        }
+        self.active_match_idx = idx % self.search_occurrences.len();
+        let (target_page, _) = self.search_occurrences[self.active_match_idx];
+        let already_rendered = self
+            .rendered_pages
+            .iter()
+            .any(|item| item.page_index == target_page);
+        if let Some(session) = &mut self.session {
+            let _ = session.set_current_page(target_page);
+        }
+        if already_rendered {
+            self.rebuild_all_overlays();
+        } else {
             self.refresh_active_render();
+        }
+        let focus_y = self.active_match_focus_y(target_page);
+        self.scroll_to_page_offset(target_page, focus_y)
+    }
+
+    fn run_search(&mut self) -> Task<Message> {
+        self.search_page_rects.clear();
+        self.search_occurrences.clear();
+        self.active_match_idx = 0;
+
+        let needle = self.search_query.trim().to_owned();
+        if needle.is_empty() {
+            self.rebuild_all_overlays();
+            return Task::none();
+        }
+
+        let (Some(session), Some(backend)) = (&mut self.session, &self.backend) else {
+            return Task::none();
+        };
+
+        let pages_hits = match backend.search_document_highlights(&session.path, &needle) {
+            Ok(hits) => hits,
+            Err(err) => {
+                self.status_message = format!("Errore ricerca PDF: {err}");
+                return Task::none();
+            }
+        };
+
+        let matched_pages = pages_hits.len();
+        for (page_idx, occs) in pages_hits {
+            for occ_idx in 0..occs.len() {
+                self.search_occurrences.push((page_idx, occ_idx));
+            }
+            self.search_page_rects.insert(page_idx, occs);
+        }
+
+        if let Some(&(first_page, _)) = self.search_occurrences.first() {
+            let total_hits = self.search_occurrences.len();
+            let already_rendered = self
+                .rendered_pages
+                .iter()
+                .any(|item| item.page_index == first_page);
+            let _ = session.set_current_page(first_page);
+            self.status_message =
+                format!("Trovate {total_hits} occorrenze in {matched_pages} pagine.");
+            if already_rendered {
+                self.rebuild_all_overlays();
+            } else {
+                self.refresh_active_render();
+            }
+            let focus_y = self.active_match_focus_y(first_page);
+            return self.scroll_to_page_offset(first_page, focus_y);
         } else {
             self.status_message = format!("Nessun risultato per \"{}\".", self.search_query);
+            self.rebuild_all_overlays();
         }
+        Task::none()
     }
 
     fn apply_rotate(&mut self, delta_deg: i16) {
@@ -467,10 +1324,19 @@ impl FerroPdfApp {
     }
 
     fn load_document(&mut self, path: PathBuf) {
+        if let (Some(prev), Some(backend)) = (&self.session, &self.backend) {
+            backend.invalidate_document(prev.id);
+        }
         let doc_id = self.next_doc_id;
         self.next_doc_id += 1;
         self.thumbnails.clear();
-        self.search_matches.clear();
+        self.page_structures.clear();
+        self.search_page_rects.clear();
+        self.search_occurrences.clear();
+        self.active_match_idx = 0;
+        self.active_drag = None;
+        self.active_widget_drag = None;
+        self.show_forms = true;
 
         if let Some(backend) = &self.backend {
             match backend.inspect_document(&path, None) {
@@ -480,15 +1346,23 @@ impl FerroPdfApp {
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("documento.pdf");
-                    self.session = Some(DocumentSession::new(
-                        doc_id,
-                        path.clone(),
-                        info.metadata,
-                        info.pages,
-                    ));
+                    let mut new_session =
+                        DocumentSession::new(doc_id, path.clone(), info.metadata, info.pages);
+                    new_session.view_mode = self.preferences.view_mode;
+                    let _ = new_session.set_zoom(self.preferences.zoom);
+                    self.session = Some(new_session);
                     self.history = CommandHistory::new();
-                    self.status_message = format!("{name} — {count} pagine");
                     self.refresh_active_render();
+                    let form_count: usize = self
+                        .page_structures
+                        .values()
+                        .map(|s| s.form_fields.len())
+                        .sum();
+                    self.status_message = if form_count > 0 {
+                        format!("{name} — {count} pagine • {form_count} campi modulo pronti")
+                    } else {
+                        format!("{name} — {count} pagine")
+                    };
                     if self.show_pages_sidebar {
                         self.refresh_thumbnails();
                     }
@@ -509,7 +1383,10 @@ impl FerroPdfApp {
                     };
                     info.page_count
                 ];
-                self.session = Some(DocumentSession::new(doc_id, path, info.metadata, pages));
+                let mut new_session = DocumentSession::new(doc_id, path, info.metadata, pages);
+                new_session.view_mode = self.preferences.view_mode;
+                let _ = new_session.set_zoom(self.preferences.zoom);
+                self.session = Some(new_session);
                 self.history = CommandHistory::new();
                 self.rendered_pages.clear();
                 self.status_message = format!(
@@ -528,45 +1405,60 @@ impl FerroPdfApp {
             return;
         };
 
-        let mut thumbs = Vec::new();
-        let limit = session.page_count().min(40);
-        for idx in 0..limit {
-            let rot = session.page_rotation(idx).unwrap_or(0);
-            if let Ok(bm) = backend.render_page(session.id, &session.path, idx, 160, rot) {
-                let handle =
-                    image::Handle::from_rgba(bm.width, bm.height, bm.rgba.as_ref().clone());
-                thumbs.push((idx, handle));
-            }
-        }
+        let thumbs = match backend.render_thumbnails_batch(
+            session.id,
+            &session.path,
+            &session.page_rotations,
+            40,
+            160,
+        ) {
+            Ok(rendered) => rendered
+                .into_iter()
+                .map(|(idx, bm)| {
+                    (
+                        idx,
+                        image::Handle::from_rgba(bm.width, bm.height, bm.rgba.as_ref().clone()),
+                    )
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
         self.thumbnails = thumbs;
     }
 
     fn refresh_active_render(&mut self) {
-        let (Some(session), Some(backend)) = (&self.session, &self.backend) else {
+        let Some(session_snapshot) = self.session.clone() else {
             self.rendered_pages.clear();
             return;
         };
 
-        let indices: Vec<usize> = match session.view_mode {
-            ViewMode::SinglePage => vec![session.current_page],
+        let indices: Vec<usize> = match session_snapshot.view_mode {
+            ViewMode::SinglePage => vec![session_snapshot.current_page],
             ViewMode::TwoPage | ViewMode::ContinuousScroll => {
-                let total = session.page_count();
-                let start = session.current_page.saturating_sub(2);
+                let total = session_snapshot.page_count();
+                let start = session_snapshot.current_page.saturating_sub(2);
                 let end = (start + MAX_CONTINUOUS_RENDER_PAGES).min(total);
                 (start..end).collect()
             }
         };
 
-        let scale_mult = if session.view_mode == ViewMode::TwoPage {
+        let scale_mult = if session_snapshot.view_mode == ViewMode::TwoPage {
             0.82
         } else {
             1.28
         };
 
+        for &page_idx in &indices {
+            self.ensure_page_structure(page_idx);
+        }
+
+        let Some(backend) = &self.backend else {
+            return;
+        };
         let mut items = Vec::with_capacity(indices.len());
         for page_idx in indices {
-            let rot = session.page_rotation(page_idx).unwrap_or(0);
-            let dims = session
+            let rot = session_snapshot.page_rotation(page_idx).unwrap_or(0);
+            let dims = session_snapshot
                 .pages
                 .get(page_idx)
                 .copied()
@@ -580,20 +1472,64 @@ impl FerroPdfApp {
                 dims.width_pt
             };
             let display_width =
-                (effective_width_pt * scale_mult * session.zoom).clamp(200.0, 2600.0);
+                (effective_width_pt * scale_mult * session_snapshot.zoom).clamp(200.0, 2600.0);
             let render_px_width = ((display_width * 1.5).round() as u32).clamp(320, 3840);
 
-            match backend.render_page(session.id, &session.path, page_idx, render_px_width, rot) {
-                Ok(bitmap) => {
-                    let handle = image::Handle::from_rgba(
-                        bitmap.width,
-                        bitmap.height,
-                        bitmap.rgba.as_ref().clone(),
+            match backend.render_page(
+                session_snapshot.id,
+                &session_snapshot.path,
+                page_idx,
+                render_px_width,
+                rot,
+            ) {
+                Ok(base_bitmap) => {
+                    let aspect = base_bitmap.height as f32 / base_bitmap.width.max(1) as f32;
+                    let display_height = (display_width * aspect).max(100.0);
+                    let base_handle = image::Handle::from_rgba(
+                        base_bitmap.width,
+                        base_bitmap.height,
+                        base_bitmap.rgba.as_ref().clone(),
                     );
+
+                    let page_annots: Vec<PageAnnotation> = session_snapshot
+                        .annotations_for_page(page_idx)
+                        .into_iter()
+                        .map(|a| PageAnnotation {
+                            id: a.id,
+                            page_index: a.page_index,
+                            kind: map_kind_for_rotation(&a.kind, rot),
+                        })
+                        .collect();
+                    let (ov_w, ov_h) = overlay_dimensions(&base_bitmap);
+                    let search_hl = collect_search_highlights_for_page(
+                        &self.search_page_rects,
+                        &self.search_occurrences,
+                        self.active_match_idx,
+                        page_idx,
+                        rot,
+                    );
+                    let overlay_bm = render_annotations_overlay(
+                        &base_bitmap,
+                        ov_w,
+                        ov_h,
+                        &page_annots,
+                        None,
+                        &search_hl,
+                    );
+                    let overlay_handle = image::Handle::from_rgba(
+                        overlay_bm.width,
+                        overlay_bm.height,
+                        overlay_bm.rgba.as_ref().clone(),
+                    );
+
                     items.push(RenderedPageItem {
                         page_index: page_idx,
-                        handle,
+                        rotation_deg: rot,
+                        base_bitmap,
+                        base_handle,
+                        overlay_handle,
                         display_width,
+                        display_height,
                     });
                 }
                 Err(err) => {
@@ -615,6 +1551,10 @@ impl FerroPdfApp {
             root = root.push(self.view_search_bar());
         }
 
+        if self.show_annot_bar && self.session.is_some() {
+            root = root.push(self.view_annot_bar());
+        }
+
         root = root.push(self.view_workspace()).push(self.view_statusbar());
         root.into()
     }
@@ -628,6 +1568,12 @@ impl FerroPdfApp {
         .align_y(Alignment::Center);
 
         if self.session.is_some() {
+            let detected_count: usize = self
+                .page_structures
+                .values()
+                .map(|s| s.form_fields.len())
+                .sum();
+
             left = left
                 .push(divider())
                 .push(toolbar_btn(
@@ -639,7 +1585,20 @@ impl FerroPdfApp {
                     "Cerca",
                     Some(Message::ToggleSearchBar),
                     self.show_search_bar,
+                ))
+                .push(toolbar_btn(
+                    "Annota",
+                    Some(Message::ToggleAnnotBar),
+                    self.show_annot_bar,
                 ));
+
+            if detected_count > 0 {
+                left = left.push(toolbar_btn(
+                    format!("Moduli ({detected_count})"),
+                    Some(Message::ToggleFormsMode),
+                    self.show_forms,
+                ));
+            }
         }
 
         let center: Element<'_, Message> = if let Some(session) = &self.session {
@@ -685,8 +1644,20 @@ impl FerroPdfApp {
         };
 
         let mut right = row![].spacing(5).align_y(Alignment::Center);
-        if self.session.is_some() {
+        if !self.is_default_pdf_app {
+            right = right.push(toolbar_btn(
+                "Imposta come predefinito",
+                Some(Message::SetDefaultPdfApp),
+                false,
+            ));
+        }
+        if let Some(session) = &self.session {
             right = right
+                .push(toolbar_btn(
+                    "Salva PDF",
+                    Some(Message::SaveAnnotatedPdf),
+                    session.is_dirty,
+                ))
                 .push(toolbar_btn(
                     "Estrai Pag.",
                     Some(Message::ExtractCurrentPage),
@@ -734,21 +1705,101 @@ impl FerroPdfApp {
             .into()
     }
 
+    fn view_annot_bar(&self) -> Element<'_, Message> {
+        let mut bar = row![
+            toolbar_btn(
+                "Scorri",
+                Some(Message::SelectTool(ActiveTool::PanSelect)),
+                self.active_tool == ActiveTool::PanSelect,
+            ),
+            toolbar_btn(
+                "Evidenzia",
+                Some(Message::SelectTool(ActiveTool::Highlight)),
+                self.active_tool == ActiveTool::Highlight,
+            ),
+            toolbar_btn(
+                "Penna",
+                Some(Message::SelectTool(ActiveTool::Ink)),
+                self.active_tool == ActiveTool::Ink,
+            ),
+            toolbar_btn(
+                "Nota",
+                Some(Message::SelectTool(ActiveTool::StickyNote)),
+                self.active_tool == ActiveTool::StickyNote,
+            ),
+            toolbar_btn(
+                "Testo",
+                Some(Message::SelectTool(ActiveTool::TextBox)),
+                self.active_tool == ActiveTool::TextBox,
+            ),
+            divider(),
+            text("Colore:")
+                .size(12)
+                .color(Color::from_rgb8(165, 174, 188)),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center);
+
+        for c in [
+            AnnotationColor::Yellow,
+            AnnotationColor::Red,
+            AnnotationColor::Blue,
+            AnnotationColor::Green,
+            AnnotationColor::Black,
+        ] {
+            bar = bar.push(color_pill_btn(c, self.active_color == c));
+        }
+
+        if self.active_tool == ActiveTool::TextBox {
+            bar = bar
+                .push(divider())
+                .push(toolbar_btn("A−", Some(Message::FontSizeSmaller), false))
+                .push(
+                    text(format!("{:.0}pt", self.text_font_size))
+                        .size(12)
+                        .color(Color::from_rgb8(195, 202, 214)),
+                )
+                .push(toolbar_btn("A+", Some(Message::FontSizeLarger), false));
+        }
+
+        bar = bar
+            .push(divider())
+            .push(toolbar_btn(
+                "Pulisci Pag.",
+                Some(Message::ClearPageAnnotations),
+                false,
+            ))
+            .push(space::horizontal())
+            .push(
+                text(self.active_tool.hint())
+                    .size(12)
+                    .color(Color::from_rgb8(152, 162, 178)),
+            )
+            .push(toolbar_btn("✕", Some(Message::ToggleAnnotBar), false));
+
+        container(bar)
+            .width(Length::Fill)
+            .height(Length::Fixed(40.0))
+            .padding([4, 12])
+            .center_y(Length::Fixed(40.0))
+            .style(searchbar_style)
+            .into()
+    }
+
     fn view_search_bar(&self) -> Element<'_, Message> {
-        let match_info = if self.search_matches.is_empty() {
+        let match_info = if self.search_occurrences.is_empty() {
             "Nessuna corrispondenza attiva".to_owned()
         } else {
-            let m = &self.search_matches[self.active_match_idx];
+            let (page_idx, _) = self.search_occurrences[self.active_match_idx];
             format!(
-                " Pagina {} ({}/{} pag. trovate, {} occorrenze qui) ",
-                m.page_index + 1,
+                " Risultato {}/{} (Pag. {}) ",
                 self.active_match_idx + 1,
-                self.search_matches.len(),
-                m.occurrences_on_page
+                self.search_occurrences.len(),
+                page_idx + 1,
             )
         };
 
-        let has_matches = !self.search_matches.is_empty();
+        let has_matches = !self.search_occurrences.is_empty();
         let bar = row![
             text("Trova nel PDF:")
                 .size(13)
@@ -793,6 +1844,8 @@ impl FerroPdfApp {
             return self.view_empty_state();
         };
 
+        let interactive = self.active_tool != ActiveTool::PanSelect;
+
         let canvas_content: Element<'_, Message> = if !self.rendered_pages.is_empty() {
             let mut pages_col = column![]
                 .spacing(22)
@@ -804,17 +1857,66 @@ impl FerroPdfApp {
                 for pair in self.rendered_pages.chunks(2) {
                     let mut pair_row = row![].spacing(20).align_y(Alignment::Start);
                     for item in pair {
-                        pair_row = pair_row.push(render_page_card(item, session.page_count()));
+                        let page_annots = session.annotations_for_page(item.page_index);
+                        let fields = self
+                            .page_structures
+                            .get(&item.page_index)
+                            .map(|s| s.form_fields.as_slice())
+                            .unwrap_or(&[]);
+                        let is_dragging = self
+                            .active_drag
+                            .as_ref()
+                            .is_some_and(|d| d.page_index == item.page_index)
+                            || self
+                                .active_widget_drag
+                                .as_ref()
+                                .is_some_and(|w| w.page_index == item.page_index);
+                        pair_row = pair_row.push(render_page_card(
+                            item,
+                            session.page_count(),
+                            interactive,
+                            is_dragging,
+                            self.show_forms && !interactive,
+                            &page_annots,
+                            fields,
+                            &session.form_values,
+                            session.zoom,
+                        ));
                     }
                     pages_col = pages_col.push(pair_row);
                 }
             } else {
                 for item in &self.rendered_pages {
-                    pages_col = pages_col.push(render_page_card(item, session.page_count()));
+                    let page_annots = session.annotations_for_page(item.page_index);
+                    let fields = self
+                        .page_structures
+                        .get(&item.page_index)
+                        .map(|s| s.form_fields.as_slice())
+                        .unwrap_or(&[]);
+                    let is_dragging = self
+                        .active_drag
+                        .as_ref()
+                        .is_some_and(|d| d.page_index == item.page_index)
+                        || self
+                            .active_widget_drag
+                            .as_ref()
+                            .is_some_and(|w| w.page_index == item.page_index);
+                    pages_col = pages_col.push(render_page_card(
+                        item,
+                        session.page_count(),
+                        interactive,
+                        is_dragging,
+                        self.show_forms && !interactive,
+                        &page_annots,
+                        fields,
+                        &session.form_values,
+                        session.zoom,
+                    ));
                 }
             }
 
             scrollable(pages_col)
+                .id(workspace_scroll_id())
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
@@ -948,6 +2050,13 @@ impl FerroPdfApp {
             })
             .unwrap_or_else(|| "-".to_owned());
 
+        let page_annot_count = session.annotations_for_page(session.current_page).len();
+        let total_annot_count = session.annotations.len();
+        let forms_on_page = self
+            .page_structures
+            .get(&session.current_page)
+            .map_or(0, |s| s.form_fields.len());
+
         let info_col = column![
             text("PROPRIETÀ DOCUMENTO")
                 .size(11)
@@ -966,10 +2075,20 @@ impl FerroPdfApp {
             prop_row("Pagine", &session.page_count().to_string()),
             prop_row("Formato", &dims),
             prop_row("Rotazione vista", &format!("{rot}°")),
+            prop_row(
+                "Annotazioni (Pag. / Tot.)",
+                &format!("{page_annot_count} / {total_annot_count}")
+            ),
+            prop_row("Campi modulo rilevati", &forms_on_page.to_string()),
             divider(),
             text("AZIONI RAPIDE PDF")
                 .size(11)
                 .color(Color::from_rgb8(140, 148, 164)),
+            toolbar_btn(
+                "Salva PDF Modificato...",
+                Some(Message::SaveAnnotatedPdf),
+                session.is_dirty,
+            ),
             toolbar_btn(
                 "Salva Copia Ruotata...",
                 Some(Message::SaveRotatedPdf),
@@ -999,7 +2118,9 @@ impl FerroPdfApp {
     fn view_statusbar(&self) -> Element<'_, Message> {
         let right_info = if let Some(session) = &self.session {
             format!(
-                "Pagina {} di {}   •   Zoom {}%   •   v{APP_VERSION}",
+                "Annotazioni: {}   •   Campi: {}   •   Pag. {} / {}   •   Zoom {}%   •   v{APP_VERSION}",
+                session.annotations.len(),
+                session.form_values.len(),
                 session.current_page + 1,
                 session.page_count(),
                 (session.zoom * 100.0).round() as u32
@@ -1029,10 +2150,219 @@ impl FerroPdfApp {
     }
 }
 
-fn render_page_card(item: &RenderedPageItem, total_pages: usize) -> Element<'_, Message> {
-    let page_sheet = container(image(item.handle.clone()).width(Length::Fixed(item.display_width)))
-        .padding(2)
-        .style(paper_sheet_style);
+#[allow(clippy::too_many_arguments)]
+fn render_page_card<'a>(
+    item: &'a RenderedPageItem,
+    total_pages: usize,
+    interactive: bool,
+    is_dragging: bool,
+    show_forms: bool,
+    page_annots: &[PageAnnotation],
+    form_fields: &[DetectedFormField],
+    form_values: &HashMap<String, String>,
+    zoom: f32,
+) -> Element<'a, Message> {
+    let page_idx = item.page_index;
+    let rot = item.rotation_deg;
+    let w = item.display_width.max(1.0);
+    let h = item.display_height.max(1.0);
+
+    // Layer 0: Immutable PDF raster (never recreated during annotating -> zero white flash).
+    let base_img = image(item.base_handle.clone())
+        .width(Length::Fixed(w))
+        .height(Length::Fixed(h));
+
+    // Layer 1: Lightweight transparent ink & text-snapped highlight overlay (< 2 MiB sync upload).
+    let overlay_img = image(item.overlay_handle.clone())
+        .width(Length::Fixed(w))
+        .height(Length::Fixed(h));
+
+    let mut page_stack = stack![base_img, overlay_img]
+        .width(Length::Fixed(w))
+        .height(Length::Fixed(h));
+
+    // When idle in an annotation/drawing tool, place the page capture UNDER the Note/Text cards
+    // so clicking empty paper inserts/draws while clicking an existing card edits/moves/deletes it.
+    if interactive && !is_dragging {
+        let capture = mouse_area(space().width(Length::Fixed(w)).height(Length::Fixed(h)))
+            .on_move(move |pt| Message::PageCursorMoved(page_idx, pt.x / w, pt.y / h))
+            .on_press(Message::PageMouseDown(page_idx))
+            .on_release(Message::PageMouseUp(page_idx));
+        page_stack = page_stack.push(capture);
+    }
+
+    // Layer 2a: Editable, draggable, single-deletable TextBox and StickyNote widgets.
+    for ann in page_annots {
+        let ann_id = ann.id;
+        match &ann.kind {
+            AnnotationKind::TextBox {
+                pos,
+                text: txt,
+                font_size_pt,
+                color,
+            } => {
+                let (r, g, b) = color.rgb_u8();
+                let vp = rotate_point(*pos, rot);
+                let px_size = (font_size_pt * 1.25 * zoom).clamp(10.0, 56.0);
+                let box_w = (165.0 * zoom).clamp(115.0, 320.0);
+
+                let move_grip = mouse_area(grip_badge("⋮⋮", Color::from_rgb8(r, g, b)))
+                    .on_press(Message::StartMoveAnnotation(page_idx, ann_id));
+                let input = text_input("Scrivi testo...", txt)
+                    .id(annot_input_id(ann_id))
+                    .on_input(move |s| Message::AnnotationTextChanged(ann_id, s))
+                    .size(px_size)
+                    .padding([1.0, 4.0])
+                    .width(Length::Fixed(box_w))
+                    .style(move |_theme, status| textbox_input_style(status, r, g, b));
+                let del_btn = small_delete_btn(ann_id, page_idx);
+
+                let widget_row = row![move_grip, input, del_btn]
+                    .spacing(2)
+                    .align_y(Alignment::Center);
+
+                page_stack = page_stack.push(
+                    pin(widget_row)
+                        .x((vp.x * w - 16.0).clamp(2.0, (w - box_w - 34.0).max(2.0)))
+                        .y((vp.y * h - px_size * 0.7).clamp(2.0, (h - 28.0).max(2.0))),
+                );
+            }
+            AnnotationKind::StickyNote {
+                pos,
+                text: note_text,
+                color,
+            } => {
+                let (r, g, b) = color.rgb_u8();
+                let vp = rotate_point(*pos, rot);
+                let card_w = (190.0 * zoom).clamp(145.0, 280.0);
+
+                let move_grip = mouse_area(grip_badge("⋮⋮ NOTA", Color::from_rgb8(r, g, b)))
+                    .on_press(Message::StartMoveAnnotation(page_idx, ann_id));
+                let del_btn = small_delete_btn(ann_id, page_idx);
+
+                let header = row![move_grip, space::horizontal(), del_btn]
+                    .spacing(4)
+                    .align_y(Alignment::Center);
+
+                let input = text_input("Scrivi nota...", note_text)
+                    .id(annot_input_id(ann_id))
+                    .on_input(move |s| Message::AnnotationTextChanged(ann_id, s))
+                    .size(12)
+                    .padding([3, 6])
+                    .width(Length::Fill)
+                    .style(note_input_style);
+
+                let card = container(column![header, input].spacing(4))
+                    .width(Length::Fixed(card_w))
+                    .padding([5, 7])
+                    .style(move |_theme| container::Style {
+                        background: Some(Background::Color(Color::from_rgb8(255, 248, 196))),
+                        border: Border {
+                            color: Color::from_rgb8(r, g, b),
+                            width: 1.5,
+                            radius: 5.0.into(),
+                        },
+                        shadow: Shadow {
+                            color: Color::from_rgba(0.0, 0.0, 0.0, 0.25),
+                            offset: Vector::new(0.0, 2.0),
+                            blur_radius: 6.0,
+                        },
+                        ..Default::default()
+                    });
+
+                page_stack = page_stack.push(
+                    pin(card)
+                        .x((vp.x * w).clamp(4.0, (w - card_w - 6.0).max(4.0)))
+                        .y((vp.y * h).clamp(4.0, (h - 68.0).max(4.0))),
+                );
+            }
+            AnnotationKind::Highlight { .. } | AnnotationKind::Ink { .. } => {}
+        }
+    }
+
+    // Layer 2b: Interactive form field inputs — auto-aligned, draggable (⋮⋮) & resizable (↔).
+    if show_forms {
+        for field in form_fields {
+            let vr = rotate_rect(field.rect, rot);
+            let x_px = (vr.x0 * w).clamp(0.0, (w - 16.0).max(0.0));
+            let y_px = (vr.y0 * h).clamp(0.0, (h - 16.0).max(0.0));
+            let fw = (vr.width() * w).max(20.0).min((w - x_px).max(20.0));
+            let fh = (vr.height() * h).max(16.0).min((h - y_px).max(16.0));
+            let current_val = form_values
+                .get(&field.id)
+                .map(String::as_str)
+                .unwrap_or(field.initial_value.as_str());
+
+            match field.kind {
+                FormFieldKind::Text => {
+                    let id_input = field.id.clone();
+                    let id_move = field.id.clone();
+                    let id_resize = field.id.clone();
+                    let font_px = (fh * 0.68).clamp(10.0, 17.0);
+                    let grip_accent = Color::from_rgb8(36, 114, 242);
+
+                    let move_grip = mouse_area(grip_badge("⋮⋮", grip_accent))
+                        .on_press(Message::StartMoveFormField(page_idx, id_move));
+                    let input = text_input(&field.label, current_val)
+                        .on_input(move |s| Message::FormFieldChanged(id_input.clone(), s))
+                        .size(font_px)
+                        .padding([1.0, 4.0])
+                        .width(Length::Fixed(fw))
+                        .style(form_input_style);
+                    let resize_grip = mouse_area(grip_badge("↔", grip_accent))
+                        .on_press(Message::StartResizeFormField(page_idx, id_resize));
+
+                    let field_row = row![move_grip, input, resize_grip]
+                        .spacing(1)
+                        .align_y(Alignment::Center);
+
+                    page_stack = page_stack.push(pin(field_row).x((x_px - 15.0).max(0.0)).y(y_px));
+                }
+                FormFieldKind::Checkbox => {
+                    let checked = matches!(current_val, "true" | "Yes" | "1" | "X");
+                    let id_toggle = field.id.clone();
+                    let id_move = field.id.clone();
+                    let side = fw.max(fh).clamp(16.0, 26.0);
+
+                    let move_grip = mouse_area(grip_badge("⋮⋮", Color::from_rgb8(36, 114, 242)))
+                        .on_press(Message::StartMoveFormField(page_idx, id_move));
+                    let cb = button(
+                        container(
+                            text(if checked { "✓" } else { "" })
+                                .size((side * 0.72).clamp(11.0, 18.0))
+                                .color(Color::from_rgb8(24, 92, 204)),
+                        )
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill),
+                    )
+                    .width(Length::Fixed(side))
+                    .height(Length::Fixed(side))
+                    .padding(0)
+                    .style(move |_theme, status| form_checkbox_style(status, checked))
+                    .on_press(Message::FormCheckboxToggled(id_toggle));
+
+                    let cb_row = row![move_grip, cb].spacing(1).align_y(Alignment::Center);
+
+                    page_stack = page_stack.push(pin(cb_row).x((x_px - 15.0).max(0.0)).y(y_px));
+                }
+            }
+        }
+    }
+
+    // Active drag capture stays on top so ink/highlight/move/resize never drops out mid-stroke.
+    if is_dragging {
+        let drag_capture = mouse_area(space().width(Length::Fixed(w)).height(Length::Fixed(h)))
+            .on_move(move |pt| Message::PageCursorMoved(page_idx, pt.x / w, pt.y / h))
+            .on_press(Message::PageMouseDown(page_idx))
+            .on_release(Message::PageMouseUp(page_idx));
+        page_stack = page_stack.push(drag_capture);
+    }
+
+    // Passive cursor tracker wrapping page_stack so last_cursor_norm is always fresh before any click.
+    let tracked_stack = mouse_area(page_stack)
+        .on_move(move |pt| Message::PageCursorMoved(page_idx, pt.x / w, pt.y / h));
+
+    let page_sheet = container(tracked_stack).padding(2).style(paper_sheet_style);
 
     let page_badge = text(format!("Pagina {} di {total_pages}", item.page_index + 1))
         .size(11)
@@ -1044,55 +2374,318 @@ fn render_page_card(item: &RenderedPageItem, total_pages: usize) -> Element<'_, 
         .into()
 }
 
-/// Builds the 64x64 RGBA window/taskbar icon programmatically so it requires zero external file I/O.
-fn build_window_icon() -> Option<window::Icon> {
-    let size = 64_u32;
-    let mut buf = vec![0_u8; (size * size * 4) as usize];
+fn overlay_dimensions(base: &RenderedBitmap) -> (u32, u32) {
+    let bw = base.width.max(1) as f32;
+    let bh = base.height.max(1) as f32;
+    let pixels = bw * bh;
+    let scale = if pixels > MAX_OVERLAY_PIXELS {
+        (MAX_OVERLAY_PIXELS / pixels).sqrt()
+    } else {
+        1.0
+    };
+    let w = (bw * scale).floor().clamp(64.0, 960.0) as u32;
+    let h = (bh * scale).floor().clamp(64.0, 1400.0) as u32;
+    (w, h)
+}
 
-    for y in 0..size {
-        for x in 0..size {
-            let nx = (x as f32 + 0.5) / size as f32;
-            let ny = (y as f32 + 0.5) / size as f32;
-            let dx = (nx - 0.5).abs() * 2.0;
-            let dy = (ny - 0.5).abs() * 2.0;
-            let dist = (dx.powi(4) + dy.powi(4)).powf(0.25);
+fn annot_input_id(id: u64) -> iced::widget::Id {
+    iced::widget::Id::from(format!("annot_input_{id}"))
+}
 
-            if dist > 0.94 {
-                continue;
-            }
+fn unrotate_rect(vr: NormalizedRect, rot_deg: u16) -> NormalizedRect {
+    let p0 = unrotate_point(NormalizedPoint::clamped(vr.x0, vr.y0), rot_deg);
+    let p1 = unrotate_point(NormalizedPoint::clamped(vr.x1, vr.y1), rot_deg);
+    NormalizedRect::from_points(p0, p1)
+}
 
-            let (mut r, mut g, mut b) = if dist > 0.86 {
-                (217_u8, 83_u8, 47_u8)
-            } else {
-                (20_u8, 25_u8, 34_u8)
-            };
+fn grip_badge<'a>(label: &'a str, accent: Color) -> Element<'a, Message> {
+    container(text(label).size(9).color(Color::WHITE))
+        .padding([2, 3])
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba(
+                accent.r, accent.g, accent.b, 0.85,
+            ))),
+            border: Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.35),
+                width: 0.8,
+                radius: 3.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}
 
-            if (0.24..=0.76).contains(&nx) && (0.16..=0.84).contains(&ny) {
-                if (nx - 0.58) > (ny - 0.16) {
-                    // Fold cut
-                } else if nx >= 0.58 && ny <= 0.34 {
-                    (r, g, b) = (242, 132, 92);
+fn small_delete_btn<'a>(ann_id: u64, page_idx: usize) -> Element<'a, Message> {
+    button(text("✕").size(10).color(Color::WHITE))
+        .padding([1, 5])
+        .style(|_theme, status| button::Style {
+            background: Some(Background::Color(
+                if matches!(status, button::Status::Hovered) {
+                    Color::from_rgb8(210, 48, 48)
                 } else {
-                    (r, g, b) = (217, 83, 47);
-                    let in_top_bar = (0.32..=0.66).contains(&nx) && (0.42..=0.48).contains(&ny);
-                    let in_mid_bar = (0.32..=0.60).contains(&nx) && (0.55..=0.61).contains(&ny);
-                    let in_bot_bar = (0.32..=0.52).contains(&nx) && (0.68..=0.74).contains(&ny);
-                    let in_stem = (0.32..=0.39).contains(&nx) && (0.42..=0.74).contains(&ny);
-                    if in_top_bar || in_mid_bar || in_bot_bar || in_stem {
-                        (r, g, b) = (248, 250, 252);
-                    }
-                }
-            }
+                    Color::from_rgba(0.55, 0.16, 0.16, 0.88)
+                },
+            )),
+            text_color: Color::WHITE,
+            border: Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.25),
+                width: 0.8,
+                radius: 3.0.into(),
+            },
+            ..Default::default()
+        })
+        .on_press(Message::RemoveSingleAnnotation(ann_id, page_idx))
+        .into()
+}
 
-            let idx = ((y * size + x) * 4) as usize;
-            buf[idx] = r;
-            buf[idx + 1] = g;
-            buf[idx + 2] = b;
-            buf[idx + 3] = 255;
+fn note_input_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let focused = matches!(status, text_input::Status::Focused { .. });
+    text_input::Style {
+        background: Background::Color(if focused {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.85)
+        } else {
+            Color::from_rgba(1.0, 0.99, 0.88, 0.65)
+        }),
+        border: Border {
+            color: Color::from_rgba(0.60, 0.50, 0.12, if focused { 0.75 } else { 0.30 }),
+            width: 1.0,
+            radius: 3.0.into(),
+        },
+        icon: Color::from_rgb8(40, 44, 52),
+        placeholder: Color::from_rgba(0.35, 0.32, 0.20, 0.65),
+        value: Color::from_rgb8(28, 32, 40),
+        selection: Color::from_rgba(0.20, 0.52, 0.98, 0.28),
+    }
+}
+
+fn textbox_input_style(status: text_input::Status, r: u8, g: u8, b: u8) -> text_input::Style {
+    let focused = matches!(status, text_input::Status::Focused { .. });
+    let hovered = matches!(status, text_input::Status::Hovered);
+    text_input::Style {
+        background: Background::Color(if focused {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.88)
+        } else if hovered {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.55)
+        } else {
+            Color::TRANSPARENT
+        }),
+        border: Border {
+            color: Color::from_rgba(
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+                if focused {
+                    0.90
+                } else if hovered {
+                    0.55
+                } else {
+                    0.22
+                },
+            ),
+            width: if focused { 1.4 } else { 0.8 },
+            radius: 2.0.into(),
+        },
+        icon: Color::from_rgb8(r, g, b),
+        placeholder: Color::from_rgba(
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+            0.55,
+        ),
+        value: Color::from_rgb8(r, g, b),
+        selection: Color::from_rgba(0.20, 0.52, 0.98, 0.28),
+    }
+}
+
+fn rotate_point(pt: NormalizedPoint, rot_deg: u16) -> NormalizedPoint {
+    match rot_deg % 360 {
+        90 => NormalizedPoint::clamped(1.0 - pt.y, pt.x),
+        180 => NormalizedPoint::clamped(1.0 - pt.x, 1.0 - pt.y),
+        270 => NormalizedPoint::clamped(pt.y, 1.0 - pt.x),
+        _ => pt,
+    }
+}
+
+fn unrotate_point(pt: NormalizedPoint, rot_deg: u16) -> NormalizedPoint {
+    match rot_deg % 360 {
+        90 => NormalizedPoint::clamped(pt.y, 1.0 - pt.x),
+        180 => NormalizedPoint::clamped(1.0 - pt.x, 1.0 - pt.y),
+        270 => NormalizedPoint::clamped(1.0 - pt.y, pt.x),
+        _ => pt,
+    }
+}
+
+fn rotate_rect(r: NormalizedRect, rot_deg: u16) -> NormalizedRect {
+    let p0 = rotate_point(NormalizedPoint::clamped(r.x0, r.y0), rot_deg);
+    let p1 = rotate_point(NormalizedPoint::clamped(r.x1, r.y1), rot_deg);
+    NormalizedRect::from_points(p0, p1)
+}
+
+fn map_kind_for_rotation(kind: &AnnotationKind, rot_deg: u16) -> AnnotationKind {
+    if rot_deg.is_multiple_of(360) {
+        return kind.clone();
+    }
+    match kind {
+        AnnotationKind::Ink {
+            points,
+            color,
+            thickness_pt,
+        } => AnnotationKind::Ink {
+            points: points.iter().map(|&p| rotate_point(p, rot_deg)).collect(),
+            color: *color,
+            thickness_pt: *thickness_pt,
+        },
+        AnnotationKind::Highlight { rects, color } => AnnotationKind::Highlight {
+            rects: rects.iter().map(|&r| rotate_rect(r, rot_deg)).collect(),
+            color: *color,
+        },
+        AnnotationKind::StickyNote { pos, text, color } => AnnotationKind::StickyNote {
+            pos: rotate_point(*pos, rot_deg),
+            text: text.clone(),
+            color: *color,
+        },
+        AnnotationKind::TextBox {
+            pos,
+            text,
+            font_size_pt,
+            color,
+        } => AnnotationKind::TextBox {
+            pos: rotate_point(*pos, rot_deg),
+            text: text.clone(),
+            font_size_pt: *font_size_pt,
+            color: *color,
+        },
+    }
+}
+
+fn workspace_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::new("workspace_pdf_scroll")
+}
+
+fn collect_search_highlights_for_page(
+    search_page_rects: &HashMap<usize, Vec<Vec<NormalizedRect>>>,
+    search_occurrences: &[(usize, usize)],
+    active_match_idx: usize,
+    page_index: usize,
+    rot_deg: u16,
+) -> Vec<(NormalizedRect, bool)> {
+    let Some(page_occurrences) = search_page_rects.get(&page_index) else {
+        return Vec::new();
+    };
+    let active_occ_on_page = search_occurrences
+        .get(active_match_idx)
+        .filter(|(p, _)| *p == page_index)
+        .map(|(_, occ_idx)| *occ_idx);
+
+    let mut out = Vec::new();
+    for (occ_idx, rects) in page_occurrences.iter().enumerate() {
+        let is_active = active_occ_on_page == Some(occ_idx);
+        for &r in rects {
+            out.push((rotate_rect(r, rot_deg), is_active));
         }
     }
+    out
+}
 
-    window::icon::from_rgba(buf, size, size).ok()
+fn color_pill_btn<'a>(color: AnnotationColor, selected: bool) -> Element<'a, Message> {
+    let (r, g, b) = color.rgb_u8();
+    let label = if selected {
+        format!("● {}", color.label())
+    } else {
+        color.label().to_owned()
+    };
+
+    button(text(label).size(12).color(Color::from_rgb8(236, 240, 246)))
+        .padding([4, 9])
+        .style(move |_theme, status| {
+            let is_black = color == AnnotationColor::Black;
+            let bg = if selected {
+                if is_black {
+                    Color::from_rgb8(14, 16, 22)
+                } else {
+                    Color::from_rgb8(
+                        (r / 2).saturating_add(25),
+                        (g / 2).saturating_add(25),
+                        (b / 2).saturating_add(25),
+                    )
+                }
+            } else if matches!(status, button::Status::Hovered) {
+                Color::from_rgb8(46, 54, 68)
+            } else {
+                Color::from_rgb8(30, 36, 46)
+            };
+            let border_color = if is_black {
+                if selected {
+                    Color::from_rgb8(198, 206, 220)
+                } else {
+                    Color::from_rgb8(116, 126, 144)
+                }
+            } else {
+                Color::from_rgb8(r, g, b)
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: Color::from_rgb8(238, 242, 248),
+                border: Border {
+                    color: border_color,
+                    width: if selected { 2.0 } else { 1.1 },
+                    radius: 5.0.into(),
+                },
+                ..Default::default()
+            }
+        })
+        .on_press(Message::SelectColor(color))
+        .into()
+}
+
+fn form_input_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let focused = matches!(status, text_input::Status::Focused { .. });
+    text_input::Style {
+        background: Background::Color(if focused {
+            Color::from_rgba(0.92, 0.96, 1.0, 0.92)
+        } else {
+            Color::from_rgba(0.20, 0.52, 0.98, 0.12)
+        }),
+        border: Border {
+            color: if focused {
+                Color::from_rgb8(36, 114, 242)
+            } else {
+                Color::from_rgba(0.20, 0.52, 0.98, 0.55)
+            },
+            width: if focused { 1.5 } else { 1.0 },
+            radius: 2.0.into(),
+        },
+        icon: Color::from_rgb8(36, 114, 242),
+        placeholder: Color::from_rgba(0.18, 0.36, 0.65, 0.55),
+        value: Color::from_rgb8(18, 24, 34),
+        selection: Color::from_rgba(0.20, 0.52, 0.98, 0.30),
+    }
+}
+
+fn form_checkbox_style(status: button::Status, checked: bool) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered);
+    button::Style {
+        background: Some(Background::Color(if checked {
+            Color::from_rgba(0.86, 0.93, 1.0, 0.90)
+        } else if hovered {
+            Color::from_rgba(0.20, 0.52, 0.98, 0.22)
+        } else {
+            Color::from_rgba(0.20, 0.52, 0.98, 0.10)
+        })),
+        text_color: Color::from_rgb8(24, 92, 204),
+        border: Border {
+            color: Color::from_rgba(0.20, 0.52, 0.98, 0.75),
+            width: 1.2,
+            radius: 2.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// Loads the 64x64 RGBA window/taskbar icon embedded at compile time from `assets/icons/app_64x64.rgba`.
+fn build_window_icon() -> Option<window::Icon> {
+    const ICON_RGBA: &[u8] = include_bytes!("../../../assets/icons/app_64x64.rgba");
+    window::icon::from_rgba(ICON_RGBA.to_vec(), 64, 64).ok()
 }
 
 fn prop_row<'a>(label: &'a str, val: &str) -> Element<'a, Message> {

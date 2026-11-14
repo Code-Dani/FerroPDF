@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "ferropdf-cli"
-version = "1.0.0"
+version = "1.2.0"
 dependencies = [
  "clap",
  "ferropdf-core",
@@ -1296,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "ferropdf-core"
-version = "1.0.0"
+version = "1.2.0"
 dependencies = [
  "parking_lot 0.13.0",
  "thiserror 2.0.21",
@@ -1304,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "ferropdf-render"
-version = "1.0.0"
+version = "1.2.0"
 dependencies = [
  "ferropdf-core",
  "parking_lot 0.13.0",
@@ -1314,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "ferropdf-struct"
-version = "1.0.0"
+version = "1.2.0"
 dependencies = [
  "ferropdf-core",
  "lopdf",
@@ -1323,7 +1323,7 @@ dependencies = [
 
 [[package]]
 name = "ferropdf-ui"
-version = "1.0.0"
+version = "1.2.0"
 dependencies = [
  "ferropdf-core",
  "ferropdf-render",

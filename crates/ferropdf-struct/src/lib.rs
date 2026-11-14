@@ -3,9 +3,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ferropdf_core::DocumentMetadata;
+use ferropdf_core::{
+    AnnotationKind, DetectedFormField, DocumentMetadata, FormFieldKind, PageAnnotation,
+};
 use lopdf::content::{Content, Operation};
-use lopdf::{Document, Object, ObjectId, Stream, dictionary};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use thiserror::Error;
 
 /// Errors raised during structural PDF inspection or rewriting.
@@ -95,7 +97,7 @@ pub fn merge_pdfs(inputs: &[PathBuf], output: &Path) -> Result<MergeSummary, Str
     for path in inputs {
         let mut doc = Document::load(path)?;
         doc.renumber_objects_with(max_id);
-        max_id = doc.max_id + 1;
+        max_id = doc.max_id.saturating_add(1);
 
         let pages = doc.get_pages();
         for page_id in pages.into_values() {
@@ -378,6 +380,507 @@ pub fn create_sample_pdf(output: &Path, num_pages: usize, title: &str) -> Result
     Ok(())
 }
 
+/// Encodes a UTF-8 string into Windows-1252 (`WinAnsiEncoding`) bytes so Type1 PDF fonts
+/// render European accented characters (e.g. `à è é ì ò ù`) accurately.
+fn to_winansi_bytes(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let b = match ch {
+            '\u{00}'..='\u{7F}' => ch as u8,
+            '\u{A0}'..='\u{FF}' => ch as u8,
+            '€' => 0x80,
+            '‚' => 0x82,
+            'ƒ' => 0x83,
+            '„' => 0x84,
+            '…' => 0x85,
+            '†' => 0x86,
+            '‡' => 0x87,
+            'ˆ' => 0x88,
+            '‰' => 0x89,
+            'Š' => 0x8A,
+            '‹' => 0x8B,
+            'Œ' => 0x8C,
+            'Ž' => 0x8E,
+            '\u{2018}' => 0x91,
+            '\u{2019}' => 0x92,
+            '\u{201C}' => 0x93,
+            '\u{201D}' => 0x94,
+            '•' => 0x95,
+            '–' => 0x96,
+            '—' => 0x97,
+            '˜' => 0x98,
+            '™' => 0x99,
+            'š' => 0x9A,
+            '›' => 0x9B,
+            'œ' => 0x9C,
+            'ž' => 0x9E,
+            'Ÿ' => 0x9F,
+            _ => b'?',
+        };
+        out.push(b);
+    }
+    out
+}
+
+/// Permanently writes page annotations (drawings, highlights, sticky notes, text),
+/// filled form fields, and view rotations into a PDF document and saves it to `output`.
+pub fn apply_annotations_to_pdf(
+    input: &Path,
+    output: &Path,
+    annotations: &[PageAnnotation],
+    filled_forms: &[(DetectedFormField, String)],
+    page_rotations: &[u16],
+) -> Result<usize, StructError> {
+    let mut doc = Document::load(input)?;
+    let all_pages = doc.get_pages();
+
+    let font_reg = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let font_bold = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica-Bold",
+        "Encoding" => "WinAnsiEncoding",
+    });
+
+    let mut applied_count = 0_usize;
+
+    for (page_num_1based, page_id) in all_pages {
+        let page_idx = (page_num_1based as usize).saturating_sub(1);
+
+        if let Some(&rot_deg) = page_rotations.get(page_idx)
+            && rot_deg % 360 != 0
+            && let Ok(page_obj) = doc.get_object_mut(page_id)
+            && let Ok(dict) = page_obj.as_dict_mut()
+        {
+            let current = dict
+                .get(b"Rotate")
+                .ok()
+                .and_then(|o| o.as_i64().ok())
+                .unwrap_or(0);
+            let next = (current + i64::from(rot_deg)).rem_euclid(360);
+            dict.set("Rotate", next);
+        }
+
+        let page_annots: Vec<&PageAnnotation> = annotations
+            .iter()
+            .filter(|a| a.page_index == page_idx)
+            .collect();
+        let page_forms: Vec<(&DetectedFormField, &str)> = filled_forms
+            .iter()
+            .filter(|(f, val)| f.page_index == page_idx && !val.trim().is_empty())
+            .map(|(f, val)| (f, val.as_str()))
+            .collect();
+
+        if page_annots.is_empty() && page_forms.is_empty() {
+            continue;
+        }
+
+        let (mx0, my0, mx1, my1) = get_page_media_box(&doc, page_id);
+        let pw = (mx1 - mx0).max(1.0);
+        let ph = (my1 - my0).max(1.0);
+
+        ensure_page_fonts(&mut doc, page_id, font_reg, font_bold);
+
+        let mut ops: Vec<Operation> = Vec::new();
+        let mut pdf_annot_ids: Vec<Object> = Vec::new();
+
+        for ann in page_annots {
+            applied_count += 1;
+            match &ann.kind {
+                AnnotationKind::Ink {
+                    points,
+                    color,
+                    thickness_pt,
+                } => {
+                    if points.is_empty() {
+                        continue;
+                    }
+                    let (r, g, b) = color.rgb_f32();
+                    ops.push(Operation::new("q", vec![]));
+                    ops.push(Operation::new("RG", vec![r.into(), g.into(), b.into()]));
+                    ops.push(Operation::new("w", vec![(*thickness_pt).into()]));
+                    ops.push(Operation::new("J", vec![1.into()]));
+                    ops.push(Operation::new("j", vec![1.into()]));
+
+                    let first = points[0];
+                    let fx = mx0 + first.x * pw;
+                    let fy = my0 + (1.0 - first.y) * ph;
+                    ops.push(Operation::new("m", vec![fx.into(), fy.into()]));
+
+                    for pt in points.iter().skip(1) {
+                        let px = mx0 + pt.x * pw;
+                        let py = my0 + (1.0 - pt.y) * ph;
+                        ops.push(Operation::new("l", vec![px.into(), py.into()]));
+                    }
+                    if points.len() == 1 {
+                        ops.push(Operation::new("l", vec![(fx + 0.5).into(), fy.into()]));
+                    }
+                    ops.push(Operation::new("S", vec![]));
+                    ops.push(Operation::new("Q", vec![]));
+                }
+                AnnotationKind::Highlight { rects, color } => {
+                    if rects.is_empty() {
+                        continue;
+                    }
+                    let (r, g, b) = color.rgb_f32();
+                    let mut ux0 = f32::MAX;
+                    let mut uy0 = f32::MAX;
+                    let mut ux1 = f32::MIN;
+                    let mut uy1 = f32::MIN;
+                    let mut quad_points: Vec<Object> = Vec::with_capacity(rects.len() * 8);
+
+                    for rect in rects {
+                        let rx0 = mx0 + rect.x0 * pw;
+                        let rx1 = mx0 + rect.x1 * pw;
+                        let ry0 = my0 + (1.0 - rect.y1) * ph;
+                        let ry1 = my0 + (1.0 - rect.y0) * ph;
+                        ux0 = ux0.min(rx0);
+                        uy0 = uy0.min(ry0);
+                        ux1 = ux1.max(rx1);
+                        uy1 = uy1.max(ry1);
+
+                        quad_points.extend([
+                            rx0.into(),
+                            ry1.into(),
+                            rx1.into(),
+                            ry1.into(),
+                            rx0.into(),
+                            ry0.into(),
+                            rx1.into(),
+                            ry0.into(),
+                        ]);
+                    }
+
+                    let annot_id = doc.add_object(dictionary! {
+                        "Type" => "Annot",
+                        "Subtype" => "Highlight",
+                        "Rect" => vec![ux0.into(), uy0.into(), ux1.into(), uy1.into()],
+                        "QuadPoints" => quad_points,
+                        "C" => vec![r.into(), g.into(), b.into()],
+                        "CA" => 0.45_f32,
+                        "F" => 4_i64,
+                    });
+                    pdf_annot_ids.push(Object::Reference(annot_id));
+                }
+                AnnotationKind::StickyNote { pos, text, color } => {
+                    let (r, g, b) = color.rgb_f32();
+                    let nx = (mx0 + pos.x * pw).min(mx1 - 165.0).max(mx0 + 8.0);
+                    let ny = (my0 + (1.0 - pos.y) * ph).min(my1 - 12.0).max(my0 + 54.0);
+                    let box_w = 158.0_f32;
+                    let box_h = 44.0_f32;
+                    let by0 = ny - box_h;
+
+                    ops.push(Operation::new("q", vec![]));
+                    ops.push(Operation::new(
+                        "rg",
+                        vec![1.0.into(), 0.97.into(), 0.72.into()],
+                    ));
+                    ops.push(Operation::new("RG", vec![r.into(), g.into(), b.into()]));
+                    ops.push(Operation::new("w", vec![1.0.into()]));
+                    ops.push(Operation::new(
+                        "re",
+                        vec![nx.into(), by0.into(), box_w.into(), box_h.into()],
+                    ));
+                    ops.push(Operation::new("B", vec![]));
+
+                    ops.push(Operation::new("rg", vec![r.into(), g.into(), b.into()]));
+                    ops.push(Operation::new(
+                        "re",
+                        vec![nx.into(), (ny - 13.0).into(), box_w.into(), 13.0.into()],
+                    ));
+                    ops.push(Operation::new("f", vec![]));
+                    ops.push(Operation::new("Q", vec![]));
+
+                    ops.push(Operation::new("BT", vec![]));
+                    ops.push(Operation::new(
+                        "rg",
+                        vec![1.0.into(), 1.0.into(), 1.0.into()],
+                    ));
+                    ops.push(Operation::new("Tf", vec!["F_FP_Bld".into(), 8.into()]));
+                    ops.push(Operation::new(
+                        "Td",
+                        vec![(nx + 6.0).into(), (ny - 10.0).into()],
+                    ));
+                    ops.push(Operation::new("Tj", vec![Object::string_literal("NOTA")]));
+                    ops.push(Operation::new("ET", vec![]));
+
+                    let snippet: String = text.chars().take(34).collect();
+                    ops.push(Operation::new("BT", vec![]));
+                    ops.push(Operation::new(
+                        "rg",
+                        vec![0.12.into(), 0.14.into(), 0.18.into()],
+                    ));
+                    ops.push(Operation::new("Tf", vec!["F_FP_Reg".into(), 9.5.into()]));
+                    ops.push(Operation::new(
+                        "Td",
+                        vec![(nx + 6.0).into(), (ny - 28.0).into()],
+                    ));
+                    ops.push(Operation::new(
+                        "Tj",
+                        vec![Object::string_literal(to_winansi_bytes(&snippet))],
+                    ));
+                    ops.push(Operation::new("ET", vec![]));
+
+                    let annot_id = doc.add_object(dictionary! {
+                        "Type" => "Annot",
+                        "Subtype" => "Text",
+                        "Name" => "Comment",
+                        "Rect" => vec![nx.into(), by0.into(), (nx + 24.0).into(), ny.into()],
+                        "Contents" => Object::string_literal(to_winansi_bytes(text.as_str())),
+                        "C" => vec![r.into(), g.into(), b.into()],
+                        "F" => 4_i64,
+                    });
+                    pdf_annot_ids.push(Object::Reference(annot_id));
+                }
+                AnnotationKind::TextBox {
+                    pos,
+                    text,
+                    font_size_pt,
+                    color,
+                } => {
+                    let (r, g, b) = color.rgb_f32();
+                    let tx = mx0 + pos.x * pw;
+                    let ty = my0 + (1.0 - pos.y) * ph;
+                    ops.push(Operation::new("q", vec![]));
+                    ops.push(Operation::new("BT", vec![]));
+                    ops.push(Operation::new("rg", vec![r.into(), g.into(), b.into()]));
+                    ops.push(Operation::new(
+                        "Tf",
+                        vec!["F_FP_Reg".into(), (*font_size_pt).into()],
+                    ));
+                    ops.push(Operation::new("Td", vec![tx.into(), ty.into()]));
+                    ops.push(Operation::new(
+                        "Tj",
+                        vec![Object::string_literal(to_winansi_bytes(text.as_str()))],
+                    ));
+                    ops.push(Operation::new("ET", vec![]));
+                    ops.push(Operation::new("Q", vec![]));
+                }
+            }
+        }
+
+        for (field, value) in page_forms {
+            applied_count += 1;
+            let fx0 = mx0 + field.rect.x0 * pw;
+            let fx1 = mx0 + field.rect.x1 * pw;
+            let fy0 = my0 + (1.0 - field.rect.y1) * ph;
+            let fy1 = my0 + (1.0 - field.rect.y0) * ph;
+            let box_w = (fx1 - fx0).max(4.0);
+            let box_h = (fy1 - fy0).max(4.0);
+
+            match field.kind {
+                FormFieldKind::Text => {
+                    let font_pt = (box_h * 0.68).clamp(8.0, 14.0);
+                    let baseline_y = fy0 + ((box_h - font_pt) * 0.35).max(1.5);
+                    ops.push(Operation::new("q", vec![]));
+                    ops.push(Operation::new("BT", vec![]));
+                    ops.push(Operation::new(
+                        "rg",
+                        vec![0.07.into(), 0.09.into(), 0.14.into()],
+                    ));
+                    ops.push(Operation::new(
+                        "Tf",
+                        vec!["F_FP_Reg".into(), font_pt.into()],
+                    ));
+                    ops.push(Operation::new(
+                        "Td",
+                        vec![(fx0 + 2.5).into(), baseline_y.into()],
+                    ));
+                    ops.push(Operation::new(
+                        "Tj",
+                        vec![Object::string_literal(to_winansi_bytes(value))],
+                    ));
+                    ops.push(Operation::new("ET", vec![]));
+                    ops.push(Operation::new("Q", vec![]));
+                }
+                FormFieldKind::Checkbox => {
+                    if matches!(value, "true" | "Yes" | "1" | "X") {
+                        ops.push(Operation::new("q", vec![]));
+                        ops.push(Operation::new(
+                            "RG",
+                            vec![0.08.into(), 0.28.into(), 0.72.into()],
+                        ));
+                        ops.push(Operation::new(
+                            "w",
+                            vec![(box_w.min(box_h) * 0.16).clamp(1.2, 2.5).into()],
+                        ));
+                        ops.push(Operation::new("J", vec![1.into()]));
+                        ops.push(Operation::new("j", vec![1.into()]));
+                        ops.push(Operation::new(
+                            "m",
+                            vec![(fx0 + box_w * 0.20).into(), (fy0 + box_h * 0.48).into()],
+                        ));
+                        ops.push(Operation::new(
+                            "l",
+                            vec![(fx0 + box_w * 0.42).into(), (fy0 + box_h * 0.24).into()],
+                        ));
+                        ops.push(Operation::new(
+                            "l",
+                            vec![(fx0 + box_w * 0.82).into(), (fy0 + box_h * 0.78).into()],
+                        ));
+                        ops.push(Operation::new("S", vec![]));
+                        ops.push(Operation::new("Q", vec![]));
+                    }
+                }
+            }
+        }
+
+        if !ops.is_empty() {
+            let pre_stream_id = doc.add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
+            let mut post_bytes = b"Q\nq\n".to_vec();
+            let encoded = Content { operations: ops }.encode()?;
+            post_bytes.extend_from_slice(&encoded);
+            post_bytes.extend_from_slice(b"\nQ\n");
+            let post_stream_id = doc.add_object(Stream::new(dictionary! {}, post_bytes));
+
+            let mut new_contents = vec![Object::Reference(pre_stream_id)];
+            if let Ok(page_obj) = doc.get_object(page_id)
+                && let Ok(dict) = page_obj.as_dict()
+                && let Ok(existing) = dict.get(b"Contents")
+            {
+                match existing {
+                    Object::Reference(id) => new_contents.push(Object::Reference(*id)),
+                    Object::Array(arr) => new_contents.extend(arr.iter().cloned()),
+                    _ => {}
+                }
+            }
+            new_contents.push(Object::Reference(post_stream_id));
+
+            if let Ok(page_obj) = doc.get_object_mut(page_id)
+                && let Ok(dict) = page_obj.as_dict_mut()
+            {
+                dict.set("Contents", Object::Array(new_contents));
+            }
+        }
+
+        if !pdf_annot_ids.is_empty() {
+            let mut combined_annots: Vec<Object> = Vec::new();
+            if let Ok(page_obj) = doc.get_object(page_id)
+                && let Ok(dict) = page_obj.as_dict()
+                && let Ok(existing_annots) = dict.get(b"Annots")
+            {
+                match existing_annots {
+                    Object::Array(arr) => combined_annots.extend(arr.iter().cloned()),
+                    Object::Reference(ref_id) => {
+                        if let Ok(Object::Array(arr)) = doc.get_object(*ref_id) {
+                            combined_annots.extend(arr.iter().cloned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            combined_annots.extend(pdf_annot_ids);
+            if let Ok(page_obj) = doc.get_object_mut(page_id)
+                && let Ok(dict) = page_obj.as_dict_mut()
+            {
+                dict.set("Annots", Object::Array(combined_annots));
+            }
+        }
+    }
+
+    doc.compress();
+    doc.save(output)?;
+    Ok(applied_count)
+}
+
+fn get_page_media_box(doc: &Document, page_id: ObjectId) -> (f32, f32, f32, f32) {
+    let mut current_id = Some(page_id);
+    for _ in 0..8 {
+        let Some(id) = current_id else {
+            break;
+        };
+        let Ok(obj) = doc.get_object(id) else {
+            break;
+        };
+        let Ok(dict) = obj.as_dict() else {
+            break;
+        };
+        if let Ok(Object::Array(arr)) = dict.get(b"MediaBox")
+            && arr.len() >= 4
+        {
+            let x0 = obj_to_f32(&arr[0]).unwrap_or(0.0);
+            let y0 = obj_to_f32(&arr[1]).unwrap_or(0.0);
+            let x1 = obj_to_f32(&arr[2]).unwrap_or(595.0);
+            let y1 = obj_to_f32(&arr[3]).unwrap_or(842.0);
+            return (x0, y0, x1, y1);
+        }
+        current_id = dict.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
+    }
+    (0.0, 0.0, 595.0, 842.0)
+}
+
+fn obj_to_f32(obj: &Object) -> Option<f32> {
+    match obj {
+        Object::Integer(i) => Some(*i as f32),
+        Object::Real(f) => Some(*f),
+        _ => None,
+    }
+}
+
+fn ensure_page_fonts(
+    doc: &mut Document,
+    page_id: ObjectId,
+    font_reg: ObjectId,
+    font_bold: ObjectId,
+) {
+    let mut res_dict = Dictionary::new();
+    let mut current_id = Some(page_id);
+    for _ in 0..8 {
+        let Some(id) = current_id else {
+            break;
+        };
+        let Ok(obj) = doc.get_object(id) else {
+            break;
+        };
+        let Ok(dict) = obj.as_dict() else {
+            break;
+        };
+        if let Ok(res_obj) = dict.get(b"Resources") {
+            match res_obj {
+                Object::Dictionary(d) => {
+                    res_dict = d.clone();
+                    break;
+                }
+                Object::Reference(r_id) => {
+                    if let Ok(Object::Dictionary(d)) = doc.get_object(*r_id) {
+                        res_dict = d.clone();
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        current_id = dict.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
+    }
+
+    let mut font_dict = match res_dict.get(b"Font") {
+        Ok(Object::Dictionary(d)) => d.clone(),
+        Ok(Object::Reference(f_id)) => doc
+            .get_object(*f_id)
+            .ok()
+            .and_then(|o| o.as_dict().ok())
+            .cloned()
+            .unwrap_or_default(),
+        _ => Dictionary::new(),
+    };
+
+    font_dict.set("F_FP_Reg", font_reg);
+    font_dict.set("F_FP_Bld", font_bold);
+    res_dict.set("Font", Object::Dictionary(font_dict));
+
+    let new_res_id = doc.add_object(Object::Dictionary(res_dict));
+    if let Ok(page_obj) = doc.get_object_mut(page_id)
+        && let Ok(dict) = page_obj.as_dict_mut()
+    {
+        dict.set("Resources", new_res_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,5 +938,79 @@ mod tests {
         for path in [pdf_a, pdf_b, merged, extracted, rotated] {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn apply_all_annotation_types_and_verify() {
+        use ferropdf_core::{AnnotationColor, NormalizedPoint, NormalizedRect};
+
+        let src = temp_path("annot_src.pdf");
+        let dst = temp_path("annot_dst.pdf");
+        create_sample_pdf(&src, 2, "Annot Test").expect("create sample");
+
+        let annotations = vec![
+            PageAnnotation {
+                id: 1,
+                page_index: 0,
+                kind: AnnotationKind::Ink {
+                    points: vec![
+                        NormalizedPoint::clamped(0.1, 0.1),
+                        NormalizedPoint::clamped(0.3, 0.2),
+                    ],
+                    color: AnnotationColor::Red,
+                    thickness_pt: 2.5,
+                },
+            },
+            PageAnnotation {
+                id: 2,
+                page_index: 0,
+                kind: AnnotationKind::Highlight {
+                    rects: vec![NormalizedRect::new(0.1, 0.3, 0.5, 0.34)],
+                    color: AnnotationColor::Yellow,
+                },
+            },
+            PageAnnotation {
+                id: 3,
+                page_index: 0,
+                kind: AnnotationKind::StickyNote {
+                    pos: NormalizedPoint::clamped(0.6, 0.2),
+                    text: "Revisionare questo paragrafo".to_owned(),
+                    color: AnnotationColor::Yellow,
+                },
+            },
+            PageAnnotation {
+                id: 4,
+                page_index: 0,
+                kind: AnnotationKind::TextBox {
+                    pos: NormalizedPoint::clamped(0.15, 0.5),
+                    text: "Testo aggiunto in FerroPDF".to_owned(),
+                    font_size_pt: 14.0,
+                    color: AnnotationColor::Blue,
+                },
+            },
+        ];
+
+        let forms = vec![(
+            DetectedFormField {
+                id: "p1_f0".to_owned(),
+                page_index: 1,
+                label: "Nome".to_owned(),
+                kind: FormFieldKind::Text,
+                rect: NormalizedRect::new(0.2, 0.6, 0.5, 0.64),
+                is_acroform: false,
+                initial_value: String::new(),
+            },
+            "Mario Rossi".to_owned(),
+        )];
+
+        let count = apply_annotations_to_pdf(&src, &dst, &annotations, &forms, &[0, 0])
+            .expect("apply annotations");
+        assert_eq!(count, 5);
+
+        let info = inspect_pdf(&dst).expect("inspect annotated pdf");
+        assert_eq!(info.page_count, 2);
+
+        let _ = std::fs::remove_file(src);
+        let _ = std::fs::remove_file(dst);
     }
 }
