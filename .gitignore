@@ -34,7 +34,11 @@ third_party/
 *.so
 *.dylib
 
-# Logs, temporary test outputs & local sample PDFs
+# Logs, temporary test outputs, release bundles & certificates
+/dist/
+*.pfx
+*.p12
+*.cer
 *.log
 *.tmp
 tmp/

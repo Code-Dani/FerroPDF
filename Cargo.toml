@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ferropdf/ferropdf"
@@ -25,6 +25,13 @@ iced = { version = "0.14", features = ["image", "tokio", "wgpu", "tiny-skia"] }
 clap = { version = "4", features = ["derive"] }
 rfd = "0.18"
 parking_lot = "0.13"
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
 [workspace.lints.rust]
 deprecated = "deny"
