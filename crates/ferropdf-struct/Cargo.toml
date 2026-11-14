@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+publish = false
 description = "Pure-Rust structural PDF manipulation (merge, split, rotate, inspect, metadata) via lopdf."
 
 [dependencies]

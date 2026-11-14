@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+publish = false
 description = "High-fidelity asynchronous PDF rendering engine backed by PDFium."
 
 [dependencies]

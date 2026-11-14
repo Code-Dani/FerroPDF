@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+publish = false
 description = "Core document model, undo/redo command history, and LRU bitmap cache for FerroPDF."
 
 [dependencies]
