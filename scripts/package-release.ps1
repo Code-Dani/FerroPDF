@@ -40,7 +40,11 @@ if ($env:FERROPDF_SIGN_PFX -and (Test-Path $env:FERROPDF_SIGN_PFX)) {
     if (-not $SignTool) {
         $SignTool = "signtool.exe"
     }
-    & $SignTool sign /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 /f $env:FERROPDF_SIGN_PFX /p $env:FERROPDF_SIGN_PASSWORD "$StageDir\ferropdf.exe" "$StageDir\ferropdf-cli.exe"
+    $FilesToSign = @("$StageDir\ferropdf.exe", "$StageDir\ferropdf-cli.exe")
+    if (Test-Path "$StageDir\pdfium.dll") {
+        $FilesToSign += "$StageDir\pdfium.dll"
+    }
+    & $SignTool sign /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 /f $env:FERROPDF_SIGN_PFX /p $env:FERROPDF_SIGN_PASSWORD @FilesToSign
 } elseif ($SelfSignedDev) {
     Write-Host "==> Signing executables with local Self-Signed Developer Certificate..." -ForegroundColor Yellow
     $Cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -eq "CN=FerroPDF Local Dev" } | Select-Object -First 1
@@ -49,6 +53,9 @@ if ($env:FERROPDF_SIGN_PFX -and (Test-Path $env:FERROPDF_SIGN_PFX)) {
     }
     Set-AuthenticodeSignature -FilePath "$StageDir\ferropdf.exe" -Certificate $Cert -HashAlgorithm SHA256 | Out-Null
     Set-AuthenticodeSignature -FilePath "$StageDir\ferropdf-cli.exe" -Certificate $Cert -HashAlgorithm SHA256 | Out-Null
+    if (Test-Path "$StageDir\pdfium.dll") {
+        Set-AuthenticodeSignature -FilePath "$StageDir\pdfium.dll" -Certificate $Cert -HashAlgorithm SHA256 | Out-Null
+    }
 }
 
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
