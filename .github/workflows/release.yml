@@ -52,8 +52,18 @@ jobs:
           ./scripts/package-release.ps1
           if (Test-Path "cert.pfx") { Remove-Item -Force "cert.pfx" }
 
+      - name: Check SignPath Configuration
+        id: signpath
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          $enabled = [bool]($env:SIGNPATH_API_TOKEN -and $env:SIGNPATH_ORGANIZATION_ID)
+          "enabled=$($enabled.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
       - name: Free OSS Code Signing via SignPath Foundation (when configured)
-        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != '' }}
+        if: steps.signpath.outputs.enabled == 'true'
         uses: signpath/github-action-submit-signing-request@v2
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -66,7 +76,7 @@ jobs:
           wait-for-completion: true
 
       - name: Refresh SHA256 after SignPath Signing
-        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != '' }}
+        if: steps.signpath.outputs.enabled == 'true'
         shell: pwsh
         run: |
           $Version = (Get-Content "VERSION" -Raw).Trim()
