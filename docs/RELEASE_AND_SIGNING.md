@@ -1,21 +1,19 @@
-# Build Release, Firma Digitale Gratuita (Code Signing) e Windows Security
+# Build Release, Installer Windows e Firma Locale
 
-Questa guida spiega come produrre il pacchetto `.exe` pronto per gli utenti finali, come ridurre i falsi positivi di **Windows Security (Defender / SmartScreen)** sui binari Rust e come **firmare digitalmente `ferropdf.exe` gratuitamente**.
+Questa guida documenta come compilare i pacchetti release di **FerroPDF** (`Setup.exe` e `.zip` portatile), come vengono gestiti gli avvisi di Windows Security e come firmare eventualmente i binari per uso personale locale.
 
----
-
-## 1. Perché Windows Security può segnalare binari Rust (e come FerroPDF lo evita)
-
-Windows Defender e SmartScreen applicano regole euristiche severe sugli eseguibili Rust non firmati. FerroPDF adotta le seguenti protezioni strutturali:
-1. **Zero processi nascosti**: la registrazione del lettore PDF predefinito in `crates/ferropdf-ui/src/default_pdf.rs` usa esclusivamente **API Win32 native** (`RegOpenKeyExW`, `RegSetValueExW`, `ShellExecuteW`), senza mai lanciare `reg.exe` o `cmd.exe` in background.
-2. **Windows Application Manifest incorporato**: `ferropdf.exe` e `ferropdf-cli.exe` includono manifest PE (`asInvoker`, Windows 10/11 `supportedOS`, DPI `PerMonitorV2`) e `VersionInfo` completa.
-3. **OCR Nativo di Sistema**: su Windows l'OCR offline usa `Windows.Media.Ocr` (componente firmato Microsoft già incluso nel sistema operativo), senza scaricare né impacchettare eseguibili o DLL di terze parti.
+> [!NOTE]
+> FerroPDF è un progetto hobbistico fornito **"AS IS"**. Le release pubbliche su GitHub non includono un certificato Code Signing commerciale a pagamento.
 
 ---
 
-## 2. Generazione Locale del Pacchetto Release (`ferropdf.exe`)
+## 1. Generazione Locale del Pacchetto Release (`win-x64`)
 
-Lo script [`scripts/package-release.ps1`](../scripts/package-release.ps1) automatizza build `--release`, bundling di `pdfium.dll`, firma Authenticode opzionale, archivio `.zip` e checksum `.sha256`:
+Lo script [`scripts/package-release.ps1`](../scripts/package-release.ps1) esegue automaticamente:
+- Build ottimizzata (`cargo build --release --workspace` con `LTO = "thin"`, `opt-level = 3`, `strip = "symbols"`).
+- **Rimozione dei percorsi locali** dai binari tramite `--remap-path-prefix` (`CARGO_ENCODED_RUSTFLAGS`), così nessun nome utente o percorso del PC di compilazione finisce in `ferropdf.exe`.
+- Incorporazione di icona `assets/icons/app.ico`, Windows Application Manifest (`asInvoker`, `PerMonitorV2` DPI) e PE `VersionInfo` (`MAJOR.MINOR.PATCH.0`).
+- Creazione della cartella standalone `dist/FerroPDF-vX.Y.Z-win-x64/`, dell'archivio `.zip`, dell'installer Windows **`FerroPDF-vX.Y.Z-win-x64-Setup.exe`** (se [Inno Setup 6](https://jrsoftware.org/isinfo.php) è installato) e dei relativi checksum `.sha256`.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1
@@ -23,57 +21,33 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1
 
 ---
 
-## 3. Firma Digitale 100% Gratuita (3 Modalità)
+## 2. Windows Security / SmartScreen & Accorgimenti nel Codice
 
-### Opzione A — Firma Locale Gratuita con Trust Automatico sul tuo PC (Consigliata per uso personale)
-Genera un certificato Code Signing locale (`CN=FerroPDF Local Dev`), firma `ferropdf.exe`, `ferropdf-cli.exe` e `pdfium.dll`, e con `-TrustLocalCert` installa il certificato pubblico nell'archivio attendibile del tuo utente (`Cert:\CurrentUser\Root` e `Cert:\CurrentUser\TrustedPublisher`, **senza privilegi di amministratore**):
+Su Windows 10/11, gli eseguibili Rust non firmati da una CA commerciale possono attivare avvisi SmartScreen o falsi positivi euristici. FerroPDF riduce questi problemi a livello architetturale:
+1. **Zero processi nascosti**: `crates/ferropdf-ui/src/default_pdf.rs` usa esclusivamente API Win32 native (`RegOpenKeyExW`, `RegSetValueExW`, `ShellExecuteW`), senza lanciare `reg.exe` o `cmd.exe`.
+2. **Application Manifest & VersionInfo completi** in `ferropdf.exe` e `ferropdf-cli.exe`.
+3. **OCR nativo di sistema** (`Windows.Media.Ocr` su Windows), senza DLL/modelli non firmati esterni.
+
+### Firma Locale Self-Signed (Solo per il Proprio PC, 100% Gratuita)
+Se compili FerroPDF sul tuo PC e vuoi una firma Authenticode valida sul tuo account Windows (senza privilegi di amministratore):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -SelfSignedDev -TrustLocalCert
 ```
 
-Puoi verificare la firma valida con:
-```powershell
-Get-AuthenticodeSignature .\dist\FerroPDF-v1.3.0-win-x64\ferropdf.exe
-```
+- Genera un certificato locale `CN=FerroPDF Local Dev` in `Cert:\CurrentUser\My`.
+- Firma `ferropdf.exe`, `ferropdf-cli.exe`, `pdfium.dll` e `Setup.exe`.
+- Con `-TrustLocalCert`, installa il solo certificato pubblico in `Cert:\CurrentUser\Root` e `TrustedPublisher` (Windows chiederà una conferma grafica una sola volta).
 
-### Opzione B — Firma Pubblica Gratuita per Open Source: SignPath Foundation (Riconosciuta da SmartScreen)
-Per distribuire `ferropdf.exe` pubblicamente su GitHub **senza avvisi SmartScreen** e **a costo zero**:
-1. Richiedi l'accesso gratuito OSS su **[SignPath Foundation](https://signpath.org/)** collegando il repository GitHub pubblico (la policy richiesta è già presente in [`SECURITY.md`](../SECURITY.md)).
-2. Configura i seguenti **Repository Secrets** su GitHub (`Settings → Secrets and variables → Actions`):
-   - `SIGNPATH_API_TOKEN`
-   - `SIGNPATH_ORGANIZATION_ID`
-   - `SIGNPATH_PROJECT_SLUG` (es. `ferropdf`)
-   - `SIGNPATH_SIGNING_POLICY_SLUG` (es. `release-signing`)
-3. A ogni tag `v*.*.*`, il workflow [`.github/workflows/release.yml`](../.github/workflows/release.yml) invierà automaticamente gli artefatti a SignPath per la firma HSM con certificato OV della SignPath Foundation e pubblicherà lo `.zip` firmato su GitHub Releases.
-
-### Opzione C — Certificato `.pfx` / `.p12` Personale o Aziendale
-Se possiedi già un certificato Code Signing `.pfx`:
-
-```powershell
-$env:FERROPDF_SIGN_PFX = "C:\percorso\certificato.pfx"
-$env:FERROPDF_SIGN_PASSWORD = "password-segreta"
-powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1
-```
-
-Su GitHub Actions puoi configurare `WINDOWS_CERT_PFX_BASE64` e `WINDOWS_CERT_PASSWORD`.
+*(Per uso aziendale o distribuzione con certificato `.pfx` personale, lo script supporta anche `$env:FERROPDF_SIGN_PFX` + `$env:FERROPDF_SIGN_PASSWORD` via `signtool.exe`.)*
 
 ---
 
-## 4. Segnalazione Falsi Positivi a Microsoft Defender (Gratuito)
+## 3. Pubblicazione Automatica su GitHub Releases
 
-Se dopo una nuova compilazione Windows Defender segnala un falso positivo su un binario pulito:
-1. Invia il file `ferropdf.exe` tramite il portale ufficiale **[Microsoft Security Intelligence](https://www.microsoft.com/en-us/wdsi/filesubmission)** selezionando *Software developer → Incorrectly detected as malware/malicious*.
-2. Microsoft aggiorna normalmente le firme cloud Defender entro 24–48 ore.
-3. Durante lo sviluppo locale, puoi aggiungere la sola cartella `target\` del workspace alle esclusioni di Windows Security per velocizzare `cargo build` ed evitare scansioni ripetute dei binari intermedi di debug.
-
----
-
-## 5. Pubblicazione su GitHub Releases
+Ogni push di un tag `v*.*.*` attiva [`.github/workflows/release.yml`](../.github/workflows/release.yml) su un runner pulito `windows-latest`, che compila e allega automaticamente `.zip`, `Setup.exe` e `.sha256` alla pagina GitHub Release:
 
 ```powershell
-git add .
-git commit -m "release: v1.3.0"
-git tag v1.3.0
+git tag -a v1.3.0 -m "FerroPDF v1.3.0"
 git push origin main --tags
 ```

@@ -1,47 +1,45 @@
-# Roadmap — Equivalente Adobe Acrobat in Rust (Zero AI)
+# Roadmap — FerroPDF (v1.3.0)
 
-Legenda: `[x]` Implementato · `[~]` In corso / Base pronta · `[ ]` Pianificato
+> Progetto hobbistico open-source fornito **"AS IS"**, senza impegno su tempistiche o completamento delle milestone future. Sviluppato con supporto AI (Gemini 4 Neon High + Gemini 4 Hydrogen High); il prodotto compilato è 100% offline e privo di AI generativa.
+
+Legenda: `[x]` Implementato · `[~]` Parziale / Base pronta · `[ ]` Pianificato (best-effort)
 
 ## M0 — Fondamenta & Repository Open-Source
 - [x] Inizializzazione Cargo Workspace (`ferropdf-core`, `ferropdf-render`, `ferropdf-struct`, `ferropdf-ui`, `ferropdf-cli`)
 - [x] Configurazione VS Code (`rust-analyzer`, `clippy`, `rustfmt`, `CodeLLDB`)
-- [x] Pipeline CI GitHub Actions (Windows, Linux, macOS)
-- [x] Licenze duali `MIT OR Apache-2.0` e documentazione iniziale
+- [x] Pipeline CI GitHub Actions (Windows, Linux, macOS + `cargo-deny` RustSec)
+- [x] Licenze duali `MIT OR Apache-2.0`, installer Windows Inno Setup e documentazione
 
 ## M1 — Lettore Veloce & Navigazione
-- [~] Apertura documenti PDF con rendering ad alta fedeltà (PDFium) e cache LRU
-- [~] Interfaccia desktop nativa (`Iced` con `wgpu` + fallback `tiny-skia`)
-- [ ] Navigazione multi-tab, scroll continuo / pagina singola / doppia pagina
-- [ ] Sidebar miniature (thumbnails), indice/segnalibri (Outline) e allegati
-- [ ] Ricerca full-text (`Ctrl+F`) con evidenziazione istantanea e selezione testo
-- [ ] Modalità scura adattiva, rotazione vista temporanea, stampa nativa OS
+- [x] Apertura documenti PDF con rendering ad alta fedeltà (PDFium) e cache LRU (256 MB)
+- [x] Interfaccia desktop nativa (`Iced 0.14` con `wgpu` + fallback `tiny-skia`)
+- [x] Scroll continuo / pagina singola / doppia pagina + sidebar miniature
+- [x] Ricerca full-text (`Ctrl+F` con focus automatico ed evidenziazione occorrenze) e zoom `Ctrl + Rotella` / `Ctrl + +/-/0`
+- [~] Navigazione multi-tab, indice/segnalibri (Outline) in UI e stampa nativa OS
 
 ## M2 — Organizzazione Pagine & Strumenti Documento
-- [~] Ispezione info/metadati, merge multi-PDF e split pagine (disponibili via core & CLI)
+- [x] Ispezione info/metadati, merge multi-PDF, estrazione pagine e rotazione permanente (GUI & CLI)
 - [ ] Riordino pagine drag-and-drop nella vista griglia
-- [ ] Inserimento pagine vuote o da altri documenti, duplicazione ed eliminazione
-- [ ] Rotazione permanente, ritaglio margini (`CropBox` / `MediaBox`)
-- [ ] Intestazioni, piè di pagina, numerazione Bates e filigrane (watermark)
+- [ ] Inserimento pagine vuote, duplicazione/eliminazione pagine, ritaglio margini (`CropBox`) e watermark
 
-## M3 — Annotazioni, Commenti & Misurazione
-- [ ] Evidenziazione, sottolineatura, barrato e note adesive (sticky notes)
-- [ ] Penna a mano libera (Ink), caselle di testo e forme vettoriali
-- [ ] Timbri standard e personalizzati + pannello commenti filtrabile
-- [ ] Import/Export annotazioni in formato standard XFDF
+## M3 — Annotazioni & Commenti
+- [x] Evidenziazione snappata sul testo (`/QuadPoints`), penna a mano libera (Ink), note adesive e caselle di testo
+- [x] Undo / Redo deterministico (`CommandHistory`)
+- [ ] Sottolineatura/barrato dedicati, forme vettoriali, timbri e import/export XFDF
 
 ## M4 — Editing Contenuti & Redazione Reale
 - [x] Inserimento, spostamento e ridimensionamento immagini (PNG con `/SMask`, JPEG, TIFF, BMP, WebP)
-- [x] Modifica blocchi testo esistenti (ispezione bounding box/font + riscrittura stream)
-- [x] **Redaction irreversibile**: rimozione effettiva di glyph, annotazioni e pixel delle immagini sottostanti + sanitize
+- [x] Modifica blocchi testo esistenti (rilevamento blocchi + modifica inline + riscrittura stream)
+- [x] **Redaction irreversibile**: rimozione effettiva di glifi, annotazioni e pixel delle immagini sottostanti + sanitize
 
 ## M5 — Moduli Interattivi & Firme Digitali
-- [~] Compilazione completa AcroForm (testo, checkbox) e rilevamento euristico su PDF piatti
-- [ ] Form Builder visuale (creazione campi e gestione tab-order)
+- [~] Compilazione AcroForm (testo, checkbox) e rilevamento euristico su PDF piatti
+- [ ] Form Builder visuale (creazione campi e tab-order)
 - [ ] Firma digitale crittografica PAdES / CMS (`.p12`/`.pfx`, RFC 3161) e verifica certificati
 
 ## M6 — Sicurezza, Ottimizzazione & OCR Offline
-- [x] Cifratura AES-128 / AES-256 con password di apertura/permessi, decifratura e apertura PDF protetti in GUI
+- [x] Cifratura AES-256 / AES-128 con password di apertura/permessi, decifratura e apertura PDF protetti in GUI
 - [x] Sanitize metadati (`/Info`, XMP, `/PieceInfo`, JavaScript/azioni)
 - [x] Ottimizzazione/compressione PDF (ricampionamento immagini JPEG, garbage collection oggetti e Object Streams)
 - [x] Export PNG/JPEG/TIFF/Text e importazione immagini in PDF multipagina
-- [x] OCR locale offline deterministico (Windows native `Windows.Media.Ocr` + layer testo invisibile ricercabile `3 Tr`, zero AI generativa)
+- [x] OCR locale offline deterministico (Windows native `Windows.Media.Ocr` + layer testo invisibile ricercabile `3 Tr`)

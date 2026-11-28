@@ -1,25 +1,29 @@
 # Architettura di FerroPDF
 
-FerroPDF è progettato come un **Cargo Workspace** modulare per garantire separazione netta delle responsabilità, compilazione incrementale rapida, testabilità end-to-end senza interfaccia grafica e indipendenza dal framework UI.
+FerroPDF è strutturato come un **Cargo Workspace** modulare per mantenere separazione netta tra stato applicativo, rendering, manipolazione strutturale PDF, GUI desktop e CLI.
+
+> Progetto hobbistico 100% offline fornito **"AS IS"** (sviluppo assistito da AI: Gemini 4 Neon High + Gemini 4 Hydrogen High; zero AI generativa dentro il prodotto).
 
 ## Diagramma dei Crate
 
 ```mermaid
 flowchart TD
-    UI["ferropdf-ui (Iced 0.14 - wgpu / tiny-skia)"] --> CORE["ferropdf-core (Sessione, Command/Undo-Redo, TileCache LRU)"]
+    UI["ferropdf-ui (Iced 0.14 - wgpu / tiny-skia)"] --> CORE["ferropdf-core (Sessione, Command/Undo-Redo, LRU Cache)"]
     CLI["ferropdf-cli (Automazione batch & test E2E)"] --> CORE
-    CORE --> RENDER["ferropdf-render (pdfium-render worker pool asincrono)"]
-    CORE --> STRUCT["ferropdf-struct (lopdf / pdf-writer: Merge, Split, Metadata, Redact)"]
+    CORE --> RENDER["ferropdf-render (PDFium, export PNG/JPEG/TIFF/TXT, Windows.Media.Ocr)"]
+    CORE --> STRUCT["ferropdf-struct (lopdf + image: Merge, Split, Edit, Redact, AES-256, Optimize)"]
 ```
 
 ## Principi di Design
 
-1. **Zero blocchi sul Thread UI**:
-   Ogni rasterizzazione di pagina o miniatura avviene su worker dedicati in `ferropdf-render`. La GUI riceve bitmap RGBA pronti per la GPU (`wgpu` texture o `tiny-skia` software fallback).
-2. **Tile Cache LRU (`ferropdf-core::cache`)**:
-   Le pagine ad alto zoom (es. 400%–1600%) vengono suddivise o memorizzate in cache LRU limitata in memoria, evitando esplosioni di RAM e scatti durante pan e scroll.
-3. **Command Pattern (`ferropdf-core::command`)**:
-   Ogni modifica al documento (rotazione, spostamento pagina, annotazione, editing testo, redazione) è incapsulata in un `DocumentCommand` con `execute()` e `undo()`, abilitando Undo/Redo illimitato e serializzabile.
-4. **Doppio Motore PDF**:
-   - **Lettura & Rendering Fedele (`ferropdf-render`)**: basato su `pdfium-render` (Google PDFium), il riferimento industriale per compatibilità su PDF complessi, font CJK/legacy, trasparenze e AcroForm.
-   - **Manipolazione Strutturale (`ferropdf-struct`)**: basato su `lopdf` in pure-Rust per merge, split, rotazioni permanenti, rimozione metadati, watermark, cifratura e redazione reale sugli stream PDF.
+1. **Zero Dipendenze di Rete (100% Offline)**:
+   Nessun crate del workspace include librerie HTTP o telemetria. Ogni operazione (incluso l'OCR locale via `Windows.Media.Ocr`) avviene strettamente sul dispositivo dell'utente.
+2. **Rendering Zero-Flash Multi-Livello (`ferropdf-ui`)**:
+   Ogni pagina è composta da 3 layer sovrapposti (`iced::widget::stack`): raster base PDFium immutabile (`Layer 0`), overlay trasparente leggero per evidenziazioni/inchiostro/anteprime redazione (`Layer 1`) e widget interattivi vettoriali per note, testo, immagini e campi modulo (`Layer 2`).
+3. **LRU Page Cache (`ferropdf-core::cache`)**:
+   La cache delle bitmap renderizzate è limitata a **256 MB** con eviction LRU, mantenendo fluido lo zoom e limitando il consumo di RAM.
+4. **Command Pattern (`ferropdf-core::command`)**:
+   Rotazioni, inserimenti/rimozioni di annotazioni, immagini, modifiche testo e aree di redazione passano da `CommandHistory` per Undo/Redo deterministico.
+5. **Doppio Motore PDF**:
+   - **Lettura, Rendering, Export & OCR (`ferropdf-render`)**: `pdfium-render` (Google PDFium) + `image` + `Windows.Media.Ocr` su Windows (con trait estensibile `OfflineOcrEngine`).
+   - **Manipolazione Strutturale (`ferropdf-struct`)**: `lopdf` + `image` in pure Rust per merge, split, rotazioni, inserimento immagini con `/SMask`, riscrittura blocchi testo, redazione reale (stream + pixel), cifratura AES-256/128, sanitize metadati, ottimizzazione con Object Streams e iniezione layer OCR invisibile (`3 Tr`).

@@ -20,8 +20,7 @@ Il formato segue [Keep a Changelog](https://keepachangelog.com/it/1.1.0/) e il p
 - **Hardening Windows Security & Firma Digitale Gratuita**:
   - Rimosso completamente lo spawn nascosto di `reg.exe` / `explorer.exe` in `default_pdf.rs`, sostituito da **API Win32 native** (`RegOpenKeyExW`, `RegCreateKeyExW`, `RegSetValueExW`, `ShellExecuteW`) per prevenire falsi positivi di Windows Defender.
   - Incorporato **Windows Application Manifest** (`asInvoker`, Windows 10/11, `PerMonitorV2` DPI) in `ferropdf.exe` e `ferropdf-cli.exe`.
-  - Aggiunta opzione `-TrustLocalCert` a `scripts/package-release.ps1` per firma locale gratuita attendibile sul proprio PC (`Cert:\CurrentUser\Root` + `TrustedPublisher`).
-  - Integrata firma gratuita open-source **SignPath Foundation** in `.github/workflows/release.yml` con policy dedicata in `SECURITY.md`.
+  - Aggiunta opzione `-TrustLocalCert` a `scripts/package-release.ps1` per firma locale gratuita attendibile sul proprio PC (`Cert:\CurrentUser\Root` + `TrustedPublisher`), rimozione percorsi locali (`--remap-path-prefix`) e installer Windows Inno Setup (`Setup.exe`).
 
 ## [1.2.0] - 2026-11-14
 
