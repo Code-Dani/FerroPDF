@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::annotation::{AnnotationKind, NormalizedPoint, PageAnnotation};
+use crate::annotation::{AnnotationKind, NormalizedPoint, NormalizedRect, PageAnnotation};
 use crate::error::CoreError;
 
 /// Intrinsic PDF page dimensions in typographic points (1 pt = 1/72 inch).
@@ -35,6 +35,8 @@ pub enum ViewMode {
 pub struct DocumentSession {
     pub id: u64,
     pub path: PathBuf,
+    /// Optional password kept strictly in RAM for encrypted PDFs (never written to disk).
+    pub password: Option<String>,
     pub metadata: DocumentMetadata,
     pub pages: Vec<PageDimension>,
     pub page_rotations: Vec<u16>,
@@ -61,6 +63,7 @@ impl DocumentSession {
         Self {
             id,
             path,
+            password: None,
             metadata,
             pages,
             page_rotations: vec![0; count],
@@ -133,7 +136,17 @@ impl DocumentSession {
                         self.is_dirty = true;
                         return true;
                     }
-                    AnnotationKind::Highlight { .. } | AnnotationKind::Ink { .. } => {}
+                    AnnotationKind::TextReplace {
+                        new_text: target, ..
+                    } => {
+                        *target = new_text;
+                        self.is_dirty = true;
+                        return true;
+                    }
+                    AnnotationKind::Highlight { .. }
+                    | AnnotationKind::Ink { .. }
+                    | AnnotationKind::Image { .. }
+                    | AnnotationKind::Redaction { .. } => {}
                 }
             }
         }
@@ -150,11 +163,61 @@ impl DocumentSession {
                         self.is_dirty = true;
                         return true;
                     }
+                    AnnotationKind::Image { rect, .. }
+                    | AnnotationKind::TextReplace { rect, .. }
+                    | AnnotationKind::Redaction { rect } => {
+                        let w = rect.width().max(0.02);
+                        let h = rect.height().max(0.015);
+                        let x0 = new_pos.x.clamp(0.0, (1.0 - w).max(0.0));
+                        let y0 = new_pos.y.clamp(0.0, (1.0 - h).max(0.0));
+                        *rect = NormalizedRect::new(x0, y0, x0 + w, y0 + h);
+                        self.is_dirty = true;
+                        return true;
+                    }
                     AnnotationKind::Highlight { .. } | AnnotationKind::Ink { .. } => {}
                 }
             }
         }
         false
+    }
+
+    pub fn resize_annotation(&mut self, id: u64, new_rect: NormalizedRect) -> bool {
+        for ann in &mut self.annotations {
+            if ann.id == id {
+                match &mut ann.kind {
+                    AnnotationKind::Image { rect, .. }
+                    | AnnotationKind::TextReplace { rect, .. }
+                    | AnnotationKind::Redaction { rect } => {
+                        *rect = new_rect;
+                        self.is_dirty = true;
+                        return true;
+                    }
+                    AnnotationKind::Highlight { .. }
+                    | AnnotationKind::Ink { .. }
+                    | AnnotationKind::StickyNote { .. }
+                    | AnnotationKind::TextBox { .. } => {}
+                }
+            }
+        }
+        false
+    }
+
+    #[must_use]
+    pub fn pending_redactions(&self) -> Vec<(usize, NormalizedRect)> {
+        self.annotations
+            .iter()
+            .filter_map(|a| match a.kind {
+                AnnotationKind::Redaction { rect } => Some((a.page_index, rect)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub fn has_pending_redactions(&self) -> bool {
+        self.annotations
+            .iter()
+            .any(|a| matches!(a.kind, AnnotationKind::Redaction { .. }))
     }
 
     pub fn set_current_page(&mut self, page_index: usize) -> Result<(), CoreError> {

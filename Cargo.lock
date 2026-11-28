@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "ferropdf-cli"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "clap",
  "ferropdf-core",
@@ -1296,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "ferropdf-core"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "parking_lot 0.13.0",
  "thiserror 2.0.21",
@@ -1304,34 +1304,40 @@ dependencies = [
 
 [[package]]
 name = "ferropdf-render"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "ferropdf-core",
+ "image",
  "parking_lot 0.13.0",
  "pdfium-render",
  "thiserror 2.0.21",
+ "windows 0.62.2",
 ]
 
 [[package]]
 name = "ferropdf-struct"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "ferropdf-core",
+ "getrandom 0.4.3",
+ "image",
  "lopdf",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "ferropdf-ui"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "ferropdf-core",
  "ferropdf-render",
  "ferropdf-struct",
  "iced",
+ "image",
  "rfd",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 
@@ -2333,6 +2339,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "getrandom 0.4.3",
+ "image",
  "indexmap",
  "itoa",
  "log",

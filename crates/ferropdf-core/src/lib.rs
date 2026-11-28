@@ -8,9 +8,10 @@ pub mod error;
 pub mod preferences;
 
 pub use annotation::{
-    AnnotationColor, AnnotationKind, DetectedFormField, FormFieldKind, NormalizedPoint,
-    NormalizedRect, PageAnnotation, TextGlyphBox, find_search_highlight_rects,
-    render_annotations_overlay, snap_highlight_to_text,
+    AnnotationColor, AnnotationKind, DetectedFormField, EditableTextBlock, FormFieldKind,
+    NormalizedPoint, NormalizedRect, OcrPageResult, OcrWord, PageAnnotation, TextGlyphBox,
+    find_search_highlight_rects, group_glyphs_into_text_blocks, render_annotations_overlay,
+    snap_highlight_to_text,
 };
 pub use cache::{PageCache, RenderKey, RenderedBitmap};
 pub use command::{

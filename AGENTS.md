@@ -16,7 +16,7 @@ Questo documento definisce le regole **obbligatorie** per qualsiasi agente AI (A
 
 ## 2. Struttura e Regole di Versioning (`MAJOR.MINOR.PATCH`)
 
-La versione corrente è **`1.2.0`**.
+La versione corrente è **`1.3.0`**.
 
 ### Single Source of Truth (3 punti sincronizzati)
 Ogni bump di versione **deve** aggiornare contestualmente:

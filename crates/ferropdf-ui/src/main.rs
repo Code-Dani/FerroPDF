@@ -1,4 +1,4 @@
-//! FerroPDF v1.2.0 desktop application built on Iced 0.14 (`wgpu` + `tiny-skia` fallback).
+//! FerroPDF v1.3.0 desktop application built on Iced 0.14 (`wgpu` + `tiny-skia` fallback).
 //!
 //! Designed with a document-first layout and a zero-flash layered page stack:
 //! immutable base page raster (Layer 0) + transparent ink/text-snapped highlight overlay (Layer 1)
@@ -17,13 +17,16 @@ use ferropdf_core::command::{
 };
 use ferropdf_core::{
     AnnotationColor, AnnotationKind, CommandHistory, DetectedFormField, DocumentSession,
-    FormFieldKind, NormalizedPoint, NormalizedRect, PageAnnotation, PageCache, PageDimension,
-    RenderedBitmap, UserPreferences, ViewMode, render_annotations_overlay, snap_highlight_to_text,
+    EditableTextBlock, FormFieldKind, NormalizedPoint, NormalizedRect, PageAnnotation, PageCache,
+    PageDimension, RenderedBitmap, UserPreferences, ViewMode, render_annotations_overlay,
+    snap_highlight_to_text,
 };
-use ferropdf_render::{PageStructureInfo, PdfiumBackend};
+use ferropdf_render::{ExportImageFormat, PageStructureInfo, PdfiumBackend};
 use ferropdf_struct::{
-    apply_annotations_to_pdf, create_sample_pdf, extract_pages, inspect_pdf, merge_pdfs,
-    rotate_pages,
+    EncryptionAlgorithm, EncryptionOptions, OptimizeOptions, PdfPermissions, SanitizeOptions,
+    apply_annotations_to_pdf_with_password, apply_redactions_to_pdf, create_sample_pdf,
+    decrypt_pdf, embed_ocr_text_layer, encrypt_pdf, extract_pages, images_to_pdf, inspect_pdf,
+    merge_pdfs, optimize_pdf, rotate_pages, sanitize_pdf,
 };
 use iced::widget::{
     button, column, container, image, mouse_area, pin, row, scrollable, space, stack, text,
@@ -71,6 +74,8 @@ enum ActiveTool {
     Ink,
     StickyNote,
     TextBox,
+    EditText,
+    Redact,
 }
 
 impl ActiveTool {
@@ -87,11 +92,17 @@ impl ActiveTool {
             Self::TextBox => {
                 "Aggiungi testo: clicca sulla pagina e inizia a scrivere direttamente nel riquadro."
             }
+            Self::EditText => {
+                "Modifica testo (M4): clicca su un blocco di testo del PDF per modificarlo inline."
+            }
+            Self::Redact => {
+                "Redazione irreversibile (M4): trascina sull'area da oscurare, poi premi 'Applica Redazione'."
+            }
         }
     }
 }
 
-/// Tracks an active drag gesture on an annotation card or fillable form field.
+/// Tracks an active drag gesture on an annotation card, image, or fillable form field.
 #[derive(Debug, Clone)]
 enum WidgetDragTarget {
     MoveFormField {
@@ -106,6 +117,9 @@ enum WidgetDragTarget {
         ann_id: u64,
         offset_x: f32,
         offset_y: f32,
+    },
+    ResizeAnnotation {
+        ann_id: u64,
     },
 }
 
@@ -148,6 +162,8 @@ struct FerroPdfApp {
     show_inspector: bool,
     show_search_bar: bool,
     show_annot_bar: bool,
+    show_tools_bar: bool,
+    show_encrypt_bar: bool,
     show_forms: bool,
     active_tool: ActiveTool,
     active_color: AnnotationColor,
@@ -156,6 +172,16 @@ struct FerroPdfApp {
     active_drag: Option<ActiveDrag>,
     active_widget_drag: Option<WidgetDrag>,
     next_annotation_id: u64,
+    image_annot_handles: HashMap<u64, image::Handle>,
+    pending_encrypted_path: Option<PathBuf>,
+    unlock_password_input: String,
+    encrypt_user_pw: String,
+    encrypt_owner_pw: String,
+    encrypt_allow_print: bool,
+    encrypt_allow_copy: bool,
+    encrypt_allow_modify: bool,
+    ocr_running: bool,
+    ctrl_pressed: bool,
     search_query: String,
     search_page_rects: HashMap<usize, Vec<Vec<NormalizedRect>>>,
     search_occurrences: Vec<(usize, usize)>,
@@ -179,6 +205,9 @@ enum Message {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    ModifiersChanged(iced::keyboard::Modifiers),
+    WindowUnfocused,
+    CtrlWheelZoom(iced::mouse::ScrollDelta),
     RotateLeft,
     RotateRight,
     Undo,
@@ -186,7 +215,11 @@ enum Message {
     TogglePagesSidebar,
     ToggleInspector,
     ToggleSearchBar,
+    OpenSearchBar,
+    CloseSearchBar,
     ToggleAnnotBar,
+    ToggleToolsBar,
+    ToggleEncryptBar,
     ToggleFormsMode,
     SelectTool(ActiveTool),
     SelectColor(AnnotationColor),
@@ -196,9 +229,42 @@ enum Message {
     AnnotationTextChanged(u64, String),
     RemoveSingleAnnotation(u64, usize),
     StartMoveAnnotation(usize, u64),
+    StartResizeAnnotation(usize, u64),
     StartMoveFormField(usize, String),
     StartResizeFormField(usize, String),
     EndWidgetDrag,
+    // M4: Image insertion, inline text block editing, irreversible redaction
+    PickInsertImage,
+    InsertImageSelected(Option<PathBuf>),
+    StartEditTextBlock(usize, String),
+    ApplyRedactionsDialog,
+    ApplyRedactionsDestinationChosen(Option<PathBuf>),
+    // M6: Encrypted PDF unlock, AES-256 encrypt/decrypt, sanitize, optimize, export/import, offline OCR
+    UnlockPasswordChanged(String),
+    SubmitUnlockPassword,
+    CancelUnlockPassword,
+    EncryptUserPwChanged(String),
+    EncryptOwnerPwChanged(String),
+    ToggleEncryptPrint,
+    ToggleEncryptCopy,
+    ToggleEncryptModify,
+    SaveEncryptedPdfDialog,
+    SaveEncryptedDestinationChosen(Option<PathBuf>),
+    DecryptPdfDialog,
+    DecryptDestinationChosen(Option<PathBuf>),
+    SanitizePdfDialog,
+    SanitizeDestinationChosen(Option<PathBuf>),
+    OptimizePdfDialog,
+    OptimizeDestinationChosen(Option<PathBuf>),
+    ExportImagesDialog(ExportImageFormat),
+    ExportImagesFolderChosen(ExportImageFormat, Option<PathBuf>),
+    ExportTextDialog,
+    ExportTextDestinationChosen(Option<PathBuf>),
+    ImportImagesToPdfDialog,
+    ImportImagesChosen(Option<(Vec<PathBuf>, PathBuf)>),
+    RunOfflineOcrDialog,
+    OcrDestinationChosen(Option<PathBuf>),
+    OcrCompleted(Result<(PathBuf, usize, usize), String>),
     FormFieldChanged(String, String),
     FormCheckboxToggled(String),
     PageCursorMoved(usize, f32, f32),
@@ -250,6 +316,8 @@ impl FerroPdfApp {
                 show_inspector: preferences.show_inspector,
                 show_search_bar: false,
                 show_annot_bar: false,
+                show_tools_bar: false,
+                show_encrypt_bar: false,
                 show_forms: true,
                 active_tool: ActiveTool::PanSelect,
                 active_color: AnnotationColor::Yellow,
@@ -258,6 +326,16 @@ impl FerroPdfApp {
                 active_drag: None,
                 active_widget_drag: None,
                 next_annotation_id: 1,
+                image_annot_handles: HashMap::new(),
+                pending_encrypted_path: None,
+                unlock_password_input: String::new(),
+                encrypt_user_pw: String::new(),
+                encrypt_owner_pw: String::new(),
+                encrypt_allow_print: true,
+                encrypt_allow_copy: true,
+                encrypt_allow_modify: false,
+                ocr_running: false,
+                ctrl_pressed: false,
                 search_query: String::new(),
                 search_page_rects: HashMap::new(),
                 search_occurrences: Vec::new(),
@@ -290,26 +368,35 @@ impl FerroPdfApp {
     }
 
     fn subscription(&self) -> iced::Subscription<Message> {
-        let needs_drag = self.active_drag.is_some() || self.active_widget_drag.is_some();
-        let needs_focus = !self.is_default_pdf_app;
-        match (needs_drag, needs_focus) {
-            (true, _) => iced::event::listen_with(|event, _status, _window| match event {
-                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
-                    iced::mouse::Button::Left,
-                )) => Some(Message::EndWidgetDrag),
-                iced::Event::Window(window::Event::Focused) => {
-                    Some(Message::RefreshDefaultPdfStatus)
+        iced::event::listen_with(|event, _status, _window| match event {
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+                Some(Message::EndWidgetDrag)
+            }
+            iced::Event::Window(window::Event::Focused) => Some(Message::RefreshDefaultPdfStatus),
+            iced::Event::Window(window::Event::Unfocused) => Some(Message::WindowUnfocused),
+            iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(mods)) => {
+                Some(Message::ModifiersChanged(mods))
+            }
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key,
+                modified_key,
+                physical_key,
+                modifiers,
+                ..
+            }) => {
+                if modifiers.command() {
+                    map_command_shortcut(&key, &modified_key, physical_key)
+                } else if matches!(
+                    key,
+                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
+                ) {
+                    Some(Message::CloseSearchBar)
+                } else {
+                    None
                 }
-                _ => None,
-            }),
-            (false, true) => iced::event::listen_with(|event, _status, _window| match event {
-                iced::Event::Window(window::Event::Focused) => {
-                    Some(Message::RefreshDefaultPdfStatus)
-                }
-                _ => None,
-            }),
-            (false, false) => iced::Subscription::none(),
-        }
+            }
+            _ => None,
+        })
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -357,8 +444,7 @@ impl FerroPdfApp {
                 }
             },
             Message::RefreshDefaultPdfStatus => {
-                let now_default = default_pdf::is_default_pdf_reader();
-                if now_default && !self.is_default_pdf_app {
+                if !self.is_default_pdf_app && default_pdf::is_default_pdf_reader() {
                     self.is_default_pdf_app = true;
                     self.status_message =
                         "FerroPDF impostato come lettore PDF predefinito!".to_owned();
@@ -430,6 +516,31 @@ impl FerroPdfApp {
                     self.refresh_active_render();
                 }
             }
+            Message::ModifiersChanged(mods) => {
+                self.ctrl_pressed = mods.command();
+            }
+            Message::WindowUnfocused => {
+                self.ctrl_pressed = false;
+            }
+            Message::CtrlWheelZoom(delta) => {
+                if self.ctrl_pressed
+                    && let Some(session) = &mut self.session
+                {
+                    let dy = match delta {
+                        iced::mouse::ScrollDelta::Lines { y, .. } => y,
+                        iced::mouse::ScrollDelta::Pixels { y, .. } => y / 30.0,
+                    };
+                    if dy.abs() > f32::EPSILON {
+                        let factor = if dy > 0.0 { 1.12 } else { 1.0 / 1.12 };
+                        let next = (session.zoom * factor)
+                            .clamp(DocumentSession::MIN_ZOOM, DocumentSession::MAX_ZOOM);
+                        let _ = session.set_zoom(next);
+                        self.preferences.zoom = session.zoom;
+                        self.save_preferences();
+                        self.refresh_active_render();
+                    }
+                }
+            }
             Message::RotateLeft => self.apply_rotate(-90),
             Message::RotateRight => self.apply_rotate(90),
             Message::Undo => {
@@ -463,11 +574,31 @@ impl FerroPdfApp {
             }
             Message::ToggleSearchBar => {
                 self.show_search_bar = !self.show_search_bar;
-                if !self.show_search_bar && !self.search_page_rects.is_empty() {
+                if self.show_search_bar {
+                    return iced::widget::operation::focus(search_input_id());
+                }
+                if !self.search_page_rects.is_empty() {
                     self.search_page_rects.clear();
                     self.search_occurrences.clear();
                     self.active_match_idx = 0;
                     self.rebuild_all_overlays();
+                }
+            }
+            Message::OpenSearchBar => {
+                if self.session.is_some() {
+                    self.show_search_bar = true;
+                    return iced::widget::operation::focus(search_input_id());
+                }
+            }
+            Message::CloseSearchBar => {
+                if self.show_search_bar {
+                    self.show_search_bar = false;
+                    if !self.search_page_rects.is_empty() {
+                        self.search_page_rects.clear();
+                        self.search_occurrences.clear();
+                        self.active_match_idx = 0;
+                        self.rebuild_all_overlays();
+                    }
                 }
             }
             Message::ToggleAnnotBar => {
@@ -480,6 +611,15 @@ impl FerroPdfApp {
                     self.active_tool = ActiveTool::Highlight;
                 }
                 self.status_message = self.active_tool.hint().to_owned();
+            }
+            Message::ToggleToolsBar => {
+                self.show_tools_bar = !self.show_tools_bar;
+                if !self.show_tools_bar {
+                    self.show_encrypt_bar = false;
+                }
+            }
+            Message::ToggleEncryptBar => {
+                self.show_encrypt_bar = !self.show_encrypt_bar;
             }
             Message::ToggleFormsMode => {
                 self.show_forms = !self.show_forms;
@@ -518,10 +658,10 @@ impl FerroPdfApp {
                             self.active_color = AnnotationColor::Red;
                         }
                     }
-                    ActiveTool::TextBox => {
+                    ActiveTool::TextBox | ActiveTool::EditText => {
                         self.active_color = AnnotationColor::Black;
                     }
-                    ActiveTool::PanSelect => {}
+                    ActiveTool::Redact | ActiveTool::PanSelect => {}
                 }
                 self.status_message = tool.hint().to_owned();
             }
@@ -578,6 +718,12 @@ impl FerroPdfApp {
                     .and_then(|a| match a.kind {
                         AnnotationKind::StickyNote { pos, .. }
                         | AnnotationKind::TextBox { pos, .. } => Some(rotate_point(pos, rot)),
+                        AnnotationKind::Image { rect, .. }
+                        | AnnotationKind::TextReplace { rect, .. }
+                        | AnnotationKind::Redaction { rect } => {
+                            let vr = rotate_rect(rect, rot);
+                            Some(NormalizedPoint::clamped(vr.x0, vr.y0))
+                        }
                         AnnotationKind::Highlight { .. } | AnnotationKind::Ink { .. } => None,
                     });
                 if let Some(vp_pos) = ann_pos {
@@ -596,6 +742,13 @@ impl FerroPdfApp {
                         },
                     });
                 }
+            }
+            Message::StartResizeAnnotation(page_index, ann_id) => {
+                self.active_drag = None;
+                self.active_widget_drag = Some(WidgetDrag {
+                    page_index,
+                    target: WidgetDragTarget::ResizeAnnotation { ann_id },
+                });
             }
             Message::StartMoveFormField(page_index, field_id) => {
                 let rot = self
@@ -634,9 +787,616 @@ impl FerroPdfApp {
             }
             Message::EndWidgetDrag => {
                 if self.active_widget_drag.take().is_some() {
-                    self.status_message = "Posizione campo aggiornata.".to_owned();
+                    self.status_message = "Posizione elemento aggiornata.".to_owned();
+                    self.rebuild_all_overlays();
                 } else if let Some(drag) = self.active_drag.take() {
                     return self.commit_drag_annotation(drag);
+                }
+            }
+            Message::PickInsertImage => {
+                if self.session.is_none() {
+                    return Task::none();
+                }
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Inserisci Immagine nella Pagina Corrente (M4)")
+                            .add_filter(
+                                "Immagini",
+                                &["png", "jpg", "jpeg", "tiff", "tif", "bmp", "webp"],
+                            )
+                            .pick_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    Message::InsertImageSelected,
+                );
+            }
+            Message::InsertImageSelected(Some(img_path)) => {
+                if let Some(session) = &mut self.session {
+                    match std::fs::read(&img_path) {
+                        Ok(raw) => match ::image::load_from_memory(&raw) {
+                            Ok(dyn_img) => {
+                                let rgba_img = dyn_img.to_rgba8();
+                                let (w, h) = rgba_img.dimensions();
+                                let rgba_arc = Arc::new(rgba_img.into_raw());
+                                let ext = img_path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .unwrap_or("png")
+                                    .to_ascii_lowercase();
+                                let page_idx = session.current_page;
+                                let page_dims =
+                                    session
+                                        .pages
+                                        .get(page_idx)
+                                        .copied()
+                                        .unwrap_or(PageDimension {
+                                            width_pt: 595.0,
+                                            height_pt: 842.0,
+                                        });
+                                let box_w = 0.34_f32;
+                                let img_aspect = (h as f32 / w.max(1) as f32).clamp(0.15, 3.5);
+                                let page_aspect =
+                                    (page_dims.width_pt / page_dims.height_pt.max(1.0)).max(0.3);
+                                let box_h = (box_w * img_aspect * page_aspect).clamp(0.08, 0.55);
+                                let rect =
+                                    NormalizedRect::new(0.14, 0.14, 0.14 + box_w, 0.14 + box_h);
+
+                                let id = self.next_annotation_id;
+                                self.next_annotation_id += 1;
+                                self.image_annot_handles.insert(
+                                    id,
+                                    image::Handle::from_rgba(w, h, rgba_arc.as_ref().clone()),
+                                );
+
+                                let ann = PageAnnotation {
+                                    id,
+                                    page_index: page_idx,
+                                    kind: AnnotationKind::Image {
+                                        rect,
+                                        rgba: rgba_arc,
+                                        width: w,
+                                        height: h,
+                                        raw_bytes: Arc::new(raw),
+                                        format_ext: ext,
+                                    },
+                                };
+                                let cmd = Box::new(AddAnnotationCommand { annotation: ann });
+                                if self.history.apply(cmd, session).is_ok() {
+                                    self.active_tool = ActiveTool::PanSelect;
+                                    self.status_message = format!(
+                                        "Immagine inserita a pagina {} (trascina ⋮⋮ per spostare o ↔ per ridimensionare).",
+                                        page_idx + 1
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                self.status_message = format!("Immagine non leggibile: {err}");
+                            }
+                        },
+                        Err(err) => {
+                            self.status_message = format!("Errore lettura immagine: {err}");
+                        }
+                    }
+                }
+            }
+            Message::InsertImageSelected(None) => {}
+            Message::StartEditTextBlock(page_idx, block_id) => {
+                let maybe_block = self
+                    .page_structures
+                    .get(&page_idx)
+                    .and_then(|s| s.text_blocks.iter().find(|b| b.id == block_id))
+                    .cloned();
+                if let (Some(block), Some(session)) = (maybe_block, &mut self.session) {
+                    let id = self.next_annotation_id;
+                    self.next_annotation_id += 1;
+                    let ann = PageAnnotation {
+                        id,
+                        page_index: page_idx,
+                        kind: AnnotationKind::TextReplace {
+                            rect: block.rect,
+                            original_text: block.text.clone(),
+                            new_text: block.text,
+                            font_size_pt: block.font_size_pt,
+                            color: AnnotationColor::Black,
+                        },
+                    };
+                    let cmd = Box::new(AddAnnotationCommand { annotation: ann });
+                    if self.history.apply(cmd, session).is_ok() {
+                        self.active_tool = ActiveTool::PanSelect;
+                        self.status_message = format!(
+                            "Blocco testo selezionato (pag. {}): modifica il testo e clicca 'Salva PDF'.",
+                            page_idx + 1
+                        );
+                        self.rebuild_page_overlay(page_idx, None);
+                        return iced::widget::operation::focus(annot_input_id(id));
+                    }
+                }
+            }
+            Message::ApplyRedactionsDialog => {
+                let Some(session) = &self.session else {
+                    return Task::none();
+                };
+                if !session.has_pending_redactions() {
+                    self.status_message =
+                        "Nessuna area di redazione marcata: usa lo strumento 'Oscura' prima."
+                            .to_owned();
+                    return Task::none();
+                }
+                let stem = session
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("documento");
+                let suggested = format!("{stem}_oscurato.pdf");
+                return Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Applica Redazione Irreversibile e Salva PDF (M4)")
+                            .set_file_name(suggested)
+                            .add_filter("Documento PDF", &["pdf"])
+                            .save_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    Message::ApplyRedactionsDestinationChosen,
+                );
+            }
+            Message::ApplyRedactionsDestinationChosen(Some(out_path)) => {
+                if let Some(session) = &self.session {
+                    let redactions = session.pending_redactions();
+                    let src_path = session.path.clone();
+                    let pw = session.password.clone();
+                    match apply_redactions_to_pdf(
+                        &src_path,
+                        &out_path,
+                        &redactions,
+                        true,
+                        pw.as_deref(),
+                    ) {
+                        Ok(summary) => {
+                            self.load_document_with_password(out_path.clone(), None);
+                            self.status_message = format!(
+                                "Redazione irreversibile completata ({} aree, {} stream testo rimossi, {} immagini oscurate, metadati sanitizzati): {}",
+                                summary.regions_redacted,
+                                summary.text_ops_stripped,
+                                summary.images_scrubbed,
+                                out_path.display()
+                            );
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Errore redazione PDF: {err}");
+                        }
+                    }
+                }
+            }
+            Message::ApplyRedactionsDestinationChosen(None) => {}
+            Message::UnlockPasswordChanged(pw) => {
+                self.unlock_password_input = pw;
+            }
+            Message::SubmitUnlockPassword => {
+                if let Some(path) = self.pending_encrypted_path.clone() {
+                    let pw = self.unlock_password_input.clone();
+                    self.load_document_with_password(path, Some(pw));
+                }
+            }
+            Message::CancelUnlockPassword => {
+                self.pending_encrypted_path = None;
+                self.unlock_password_input.clear();
+                self.status_message = "Apertura PDF cifrato annullata.".to_owned();
+            }
+            Message::EncryptUserPwChanged(pw) => {
+                self.encrypt_user_pw = pw;
+            }
+            Message::EncryptOwnerPwChanged(pw) => {
+                self.encrypt_owner_pw = pw;
+            }
+            Message::ToggleEncryptPrint => {
+                self.encrypt_allow_print = !self.encrypt_allow_print;
+            }
+            Message::ToggleEncryptCopy => {
+                self.encrypt_allow_copy = !self.encrypt_allow_copy;
+            }
+            Message::ToggleEncryptModify => {
+                self.encrypt_allow_modify = !self.encrypt_allow_modify;
+            }
+            Message::SaveEncryptedPdfDialog => {
+                let Some(session) = &self.session else {
+                    return Task::none();
+                };
+                if self.encrypt_user_pw.is_empty() && self.encrypt_owner_pw.is_empty() {
+                    self.status_message =
+                        "Inserisci almeno una password di apertura o proprietario prima di cifrare."
+                            .to_owned();
+                    return Task::none();
+                }
+                let stem = session
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("documento");
+                let suggested = format!("{stem}_cifrato.pdf");
+                return Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Salva PDF Cifrato AES-256 (M6)")
+                            .set_file_name(suggested)
+                            .add_filter("Documento PDF", &["pdf"])
+                            .save_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    Message::SaveEncryptedDestinationChosen,
+                );
+            }
+            Message::SaveEncryptedDestinationChosen(Some(out_path)) => {
+                if let Some(session) = &self.session {
+                    let opts = EncryptionOptions {
+                        user_password: self.encrypt_user_pw.clone(),
+                        owner_password: self.encrypt_owner_pw.clone(),
+                        algorithm: EncryptionAlgorithm::Aes256,
+                        permissions: PdfPermissions {
+                            allow_print: self.encrypt_allow_print,
+                            allow_high_quality_print: self.encrypt_allow_print,
+                            allow_copy: self.encrypt_allow_copy,
+                            allow_modify: self.encrypt_allow_modify,
+                            allow_annotations_and_forms: true,
+                        },
+                        encrypt_metadata: true,
+                    };
+                    match encrypt_pdf(&session.path, &out_path, &opts, session.password.as_deref())
+                    {
+                        Ok(()) => {
+                            self.show_encrypt_bar = false;
+                            self.encrypt_user_pw.clear();
+                            self.encrypt_owner_pw.clear();
+                            self.status_message =
+                                format!("PDF cifrato con AES-256 salvato: {}", out_path.display());
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Errore cifratura AES-256: {err}");
+                        }
+                    }
+                }
+            }
+            Message::SaveEncryptedDestinationChosen(None) => {}
+            Message::DecryptPdfDialog => {
+                let Some(session) = &self.session else {
+                    return Task::none();
+                };
+                let stem = session
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("documento");
+                let suggested = format!("{stem}_decifrato.pdf");
+                return Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Salva Copia Senza Password (M6)")
+                            .set_file_name(suggested)
+                            .add_filter("Documento PDF", &["pdf"])
+                            .save_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    Message::DecryptDestinationChosen,
+                );
+            }
+            Message::DecryptDestinationChosen(Some(out_path)) => {
+                if let Some(session) = &self.session {
+                    let pw = session.password.as_deref().unwrap_or("");
+                    match decrypt_pdf(&session.path, &out_path, pw) {
+                        Ok(was_enc) => {
+                            self.status_message = if was_enc {
+                                format!("Password rimossa e PDF salvato: {}", out_path.display())
+                            } else {
+                                format!(
+                                    "Il PDF non era cifrato; copia salvata in: {}",
+                                    out_path.display()
+                                )
+                            };
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Errore rimozione password: {err}");
+                        }
+                    }
+                }
+            }
+            Message::DecryptDestinationChosen(None) => {}
+            Message::SanitizePdfDialog => {
+                let Some(session) = &self.session else {
+                    return Task::none();
+                };
+                let stem = session
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("documento");
+                let suggested = format!("{stem}_sanitizzato.pdf");
+                return Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Salva PDF Sanitizzato senza Metadati/Script (M6)")
+                            .set_file_name(suggested)
+                            .add_filter("Documento PDF", &["pdf"])
+                            .save_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    Message::SanitizeDestinationChosen,
+                );
+            }
+            Message::SanitizeDestinationChosen(Some(out_path)) => {
+                if let Some(session) = &self.session {
+                    match sanitize_pdf(
+                        &session.path,
+                        &out_path,
+                        &SanitizeOptions::default(),
+                        session.password.as_deref(),
+                    ) {
+                        Ok(s) => {
+                            self.status_message = format!(
+                                "PDF sanitizzato (Info rimossi: {}, XMP: {}, Script/Azioni: {}, Oggetti puliti: {}): {}",
+                                s.info_removed,
+                                s.xmp_streams_removed,
+                                s.scripts_or_actions_removed,
+                                s.objects_pruned,
+                                out_path.display()
+                            );
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Errore sanitize PDF: {err}");
+                        }
+                    }
+                }
+            }
+            Message::SanitizeDestinationChosen(None) => {}
+            Message::OptimizePdfDialog => {
+                let Some(session) = &self.session else {
+                    return Task::none();
+                };
+                let stem = session
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("documento");
+                let suggested = format!("{stem}_ottimizzato.pdf");
+                return Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Ottimizza e Comprimi PDF (M6)")
+                            .set_file_name(suggested)
+                            .add_filter("Documento PDF", &["pdf"])
+                            .save_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    Message::OptimizeDestinationChosen,
+                );
+            }
+            Message::OptimizeDestinationChosen(Some(out_path)) => {
+                if let Some(session) = &self.session {
+                    match optimize_pdf(
+                        &session.path,
+                        &out_path,
+                        &OptimizeOptions::default(),
+                        session.password.as_deref(),
+                    ) {
+                        Ok(s) => {
+                            self.status_message = format!(
+                                "PDF ottimizzato: {:.1} KB → {:.1} KB (-{:.1}%, {} immagini compresse, {} oggetti rimossi): {}",
+                                s.original_bytes as f64 / 1024.0,
+                                s.optimized_bytes as f64 / 1024.0,
+                                s.saved_percent(),
+                                s.images_recompressed,
+                                s.objects_pruned,
+                                out_path.display()
+                            );
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Errore ottimizzazione PDF: {err}");
+                        }
+                    }
+                }
+            }
+            Message::OptimizeDestinationChosen(None) => {}
+            Message::ExportImagesDialog(fmt) => {
+                if self.session.is_none() {
+                    return Task::none();
+                }
+                return Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Scegli cartella di esportazione immagini (M6)")
+                            .pick_folder()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    move |folder| Message::ExportImagesFolderChosen(fmt, folder),
+                );
+            }
+            Message::ExportImagesFolderChosen(fmt, Some(dir)) => {
+                if let (Some(session), Some(backend)) = (&self.session, &self.backend) {
+                    match backend.export_pages_as_images(
+                        &session.path,
+                        session.password.as_deref(),
+                        &dir,
+                        fmt,
+                        150,
+                        None,
+                    ) {
+                        Ok(files) => {
+                            self.status_message = format!(
+                                "Esportate {} pagine in {} ({}) in {}",
+                                files.len(),
+                                fmt.extension().to_uppercase(),
+                                "150 DPI",
+                                dir.display()
+                            );
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Errore esportazione immagini: {err}");
+                        }
+                    }
+                }
+            }
+            Message::ExportImagesFolderChosen(_, None) => {}
+            Message::ExportTextDialog => {
+                let Some(session) = &self.session else {
+                    return Task::none();
+                };
+                let stem = session
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("documento");
+                let suggested = format!("{stem}.txt");
+                return Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Esporta Testo Documento (.txt)")
+                            .set_file_name(suggested)
+                            .add_filter("File di testo", &["txt"])
+                            .save_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    Message::ExportTextDestinationChosen,
+                );
+            }
+            Message::ExportTextDestinationChosen(Some(out_txt)) => {
+                if let (Some(session), Some(backend)) = (&self.session, &self.backend) {
+                    match backend.export_document_text(
+                        &session.path,
+                        session.password.as_deref(),
+                        &out_txt,
+                    ) {
+                        Ok(pages) => {
+                            self.status_message = format!(
+                                "Testo estratto da {pages} pagine salvato in {}",
+                                out_txt.display()
+                            );
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Errore esportazione testo: {err}");
+                        }
+                    }
+                }
+            }
+            Message::ExportTextDestinationChosen(None) => {}
+            Message::ImportImagesToPdfDialog => {
+                return Task::perform(
+                    async {
+                        let files = rfd::AsyncFileDialog::new()
+                            .set_title("Seleziona una o più immagini da convertire in PDF (M6)")
+                            .add_filter(
+                                "Immagini",
+                                &["png", "jpg", "jpeg", "tiff", "tif", "bmp", "webp"],
+                            )
+                            .pick_files()
+                            .await?;
+                        let paths: Vec<PathBuf> =
+                            files.into_iter().map(|h| h.path().to_path_buf()).collect();
+                        if paths.is_empty() {
+                            return None;
+                        }
+                        let dest = rfd::AsyncFileDialog::new()
+                            .set_title("Salva nuovo PDF da immagini...")
+                            .set_file_name("immagini_importate.pdf")
+                            .add_filter("Documento PDF", &["pdf"])
+                            .save_file()
+                            .await?
+                            .path()
+                            .to_path_buf();
+                        Some((paths, dest))
+                    },
+                    Message::ImportImagesChosen,
+                );
+            }
+            Message::ImportImagesChosen(Some((imgs, dest_pdf))) => {
+                match images_to_pdf(&imgs, &dest_pdf) {
+                    Ok(count) => {
+                        self.load_document(dest_pdf.clone());
+                        self.status_message = format!(
+                            "Creato PDF da {count} immagini e aperto: {}",
+                            dest_pdf.display()
+                        );
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Errore importazione immagini: {err}");
+                    }
+                }
+            }
+            Message::ImportImagesChosen(None) => {}
+            Message::RunOfflineOcrDialog => {
+                if self.ocr_running {
+                    return Task::none();
+                }
+                let Some(session) = &self.session else {
+                    return Task::none();
+                };
+                let stem = session
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("documento");
+                let suggested = format!("{stem}_ocr_ricercabile.pdf");
+                return Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Salva PDF Ricercabile con OCR Offline (M6)")
+                            .set_file_name(suggested)
+                            .add_filter("Documento PDF", &["pdf"])
+                            .save_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    Message::OcrDestinationChosen,
+                );
+            }
+            Message::OcrDestinationChosen(Some(out_path)) => {
+                let Some(session) = &self.session else {
+                    return Task::none();
+                };
+                let src_path = session.path.clone();
+                let pw = session.password.clone();
+                self.ocr_running = true;
+                self.status_message =
+                    "OCR offline deterministico in corso (nessun cloud / nessuna AI generativa)..."
+                        .to_owned();
+                return Task::perform(
+                    async move {
+                        let cache = Arc::new(PageCache::new(64 * 1024 * 1024));
+                        let backend = PdfiumBackend::bind_default(cache)
+                            .map_err(|e| format!("PDFium: {e}"))?;
+                        let ocr_pages = backend
+                            .ocr_document_pages(&src_path, pw.as_deref(), None, 200, None)
+                            .map_err(|e| format!("OCR: {e}"))?;
+                        let page_count = ocr_pages.len();
+                        let word_count =
+                            embed_ocr_text_layer(&src_path, &out_path, &ocr_pages, pw.as_deref())
+                                .map_err(|e| format!("Scrittura layer OCR: {e}"))?;
+                        Ok::<_, String>((out_path, page_count, word_count))
+                    },
+                    Message::OcrCompleted,
+                );
+            }
+            Message::OcrDestinationChosen(None) => {}
+            Message::OcrCompleted(result) => {
+                self.ocr_running = false;
+                match result {
+                    Ok((out_path, pages, words)) => {
+                        self.load_document(out_path.clone());
+                        self.status_message = format!(
+                            "OCR offline completato: {words} parole ricercabili aggiunte su {pages} pagine ({})",
+                            out_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Errore OCR offline: {err}");
+                    }
                 }
             }
             Message::FormFieldChanged(field_id, val) => {
@@ -676,7 +1436,12 @@ impl FerroPdfApp {
                 }
             }
             Message::PageMouseDown(page_index) => {
-                if self.active_widget_drag.is_some() || self.active_tool == ActiveTool::PanSelect {
+                if self.active_widget_drag.is_some()
+                    || matches!(
+                        self.active_tool,
+                        ActiveTool::PanSelect | ActiveTool::EditText
+                    )
+                {
                     return Task::none();
                 }
                 let start_pt = self
@@ -744,12 +1509,13 @@ impl FerroPdfApp {
                         }
                     }
 
-                    match apply_annotations_to_pdf(
+                    match apply_annotations_to_pdf_with_password(
                         &session.path,
                         &out_path,
                         &session.annotations,
                         &filled_forms,
                         &session.page_rotations,
+                        session.password.as_deref(),
                     ) {
                         Ok(count) => {
                             session.is_dirty = false;
@@ -916,7 +1682,7 @@ impl FerroPdfApp {
             .unwrap_or(&[]);
 
         match self.active_tool {
-            ActiveTool::PanSelect => None,
+            ActiveTool::PanSelect | ActiveTool::EditText => None,
             ActiveTool::Highlight => {
                 let rects = snap_highlight_to_text(glyphs, drag.start, drag.current);
                 if rects.is_empty() {
@@ -944,6 +1710,14 @@ impl FerroPdfApp {
                 font_size_pt: self.text_font_size,
                 color: self.active_color,
             }),
+            ActiveTool::Redact => {
+                let r = NormalizedRect::from_points(drag.start, drag.current);
+                if r.width() < 0.008 && r.height() < 0.008 {
+                    None
+                } else {
+                    Some(AnnotationKind::Redaction { rect: r })
+                }
+            }
         }
     }
 
@@ -1072,6 +1846,26 @@ impl FerroPdfApp {
                     session.move_annotation(*ann_id, doc_pt);
                 }
             }
+            WidgetDragTarget::ResizeAnnotation { ann_id } => {
+                if let Some(session) = &mut self.session {
+                    let existing_rect = session
+                        .annotations
+                        .iter()
+                        .find(|a| a.id == *ann_id)
+                        .and_then(|a| match a.kind {
+                            AnnotationKind::Image { rect, .. }
+                            | AnnotationKind::TextReplace { rect, .. }
+                            | AnnotationKind::Redaction { rect } => Some(rotate_rect(rect, rot)),
+                            _ => None,
+                        });
+                    if let Some(vr) = existing_rect {
+                        let nx1 = vp.x.clamp((vr.x0 + 0.03).min(1.0), 1.0);
+                        let ny1 = vp.y.clamp((vr.y0 + 0.02).min(1.0), 1.0);
+                        let new_vr = NormalizedRect::new(vr.x0, vr.y0, nx1, ny1);
+                        session.resize_annotation(*ann_id, unrotate_rect(new_vr, rot));
+                    }
+                }
+            }
         }
     }
 
@@ -1128,6 +1922,10 @@ impl FerroPdfApp {
                     ActiveTool::TextBox => {
                         "Riquadro testo inserito: inizia a scrivere (modalità Scorri riattivata)"
                     }
+                    ActiveTool::EditText => "Blocco testo in modifica",
+                    ActiveTool::Redact => {
+                        "Area di redazione marcata: clicca 'Applica Redazione...' per rimuovere i dati in modo irreversibile"
+                    }
                     ActiveTool::PanSelect => "Annotazione aggiunta",
                 };
                 self.status_message = format!(
@@ -1160,7 +1958,11 @@ impl FerroPdfApp {
         let (Some(session), Some(backend)) = (&mut self.session, &self.backend) else {
             return;
         };
-        if let Ok(structure) = backend.extract_page_structure(&session.path, page_idx) {
+        if let Ok(structure) = backend.extract_page_structure_with_password(
+            &session.path,
+            session.password.as_deref(),
+            page_idx,
+        ) {
             for field in &structure.form_fields {
                 if !field.initial_value.is_empty() && !session.form_values.contains_key(&field.id) {
                     session
@@ -1268,7 +2070,11 @@ impl FerroPdfApp {
             return Task::none();
         };
 
-        let pages_hits = match backend.search_document_highlights(&session.path, &needle) {
+        let pages_hits = match backend.search_document_highlights_with_password(
+            &session.path,
+            session.password.as_deref(),
+            &needle,
+        ) {
             Ok(hits) => hits,
             Err(err) => {
                 self.status_message = format!("Errore ricerca PDF: {err}");
@@ -1324,6 +2130,10 @@ impl FerroPdfApp {
     }
 
     fn load_document(&mut self, path: PathBuf) {
+        self.load_document_with_password(path, None);
+    }
+
+    fn load_document_with_password(&mut self, path: PathBuf, password: Option<String>) {
         if let (Some(prev), Some(backend)) = (&self.session, &self.backend) {
             backend.invalidate_document(prev.id);
         }
@@ -1331,6 +2141,7 @@ impl FerroPdfApp {
         self.next_doc_id += 1;
         self.thumbnails.clear();
         self.page_structures.clear();
+        self.image_annot_handles.clear();
         self.search_page_rects.clear();
         self.search_occurrences.clear();
         self.active_match_idx = 0;
@@ -1339,8 +2150,10 @@ impl FerroPdfApp {
         self.show_forms = true;
 
         if let Some(backend) = &self.backend {
-            match backend.inspect_document(&path, None) {
+            match backend.inspect_document(&path, password.as_deref()) {
                 Ok(info) => {
+                    self.pending_encrypted_path = None;
+                    self.unlock_password_input.clear();
                     let count = info.pages.len();
                     let name = path
                         .file_name()
@@ -1348,6 +2161,7 @@ impl FerroPdfApp {
                         .unwrap_or("documento.pdf");
                     let mut new_session =
                         DocumentSession::new(doc_id, path.clone(), info.metadata, info.pages);
+                    new_session.password = password;
                     new_session.view_mode = self.preferences.view_mode;
                     let _ = new_session.set_zoom(self.preferences.zoom);
                     self.session = Some(new_session);
@@ -1369,6 +2183,21 @@ impl FerroPdfApp {
                     return;
                 }
                 Err(err) => {
+                    let err_str = err.to_string();
+                    if err_str.to_ascii_lowercase().contains("password")
+                        || inspect_pdf(&path)
+                            .map(|i| i.metadata.is_encrypted)
+                            .unwrap_or(false)
+                    {
+                        self.pending_encrypted_path = Some(path.clone());
+                        self.status_message = if password.is_some() {
+                            "Password non corretta: riprova a sbloccare il PDF protetto.".to_owned()
+                        } else {
+                            "PDF protetto da password: inserisci la password nella barra in alto."
+                                .to_owned()
+                        };
+                        return;
+                    }
                     self.status_message = format!("Errore caricamento PDF: {err}");
                 }
             }
@@ -1405,9 +2234,10 @@ impl FerroPdfApp {
             return;
         };
 
-        let thumbs = match backend.render_thumbnails_batch(
+        let thumbs = match backend.render_thumbnails_batch_with_password(
             session.id,
             &session.path,
+            session.password.as_deref(),
             &session.page_rotations,
             40,
             160,
@@ -1475,9 +2305,10 @@ impl FerroPdfApp {
                 (effective_width_pt * scale_mult * session_snapshot.zoom).clamp(200.0, 2600.0);
             let render_px_width = ((display_width * 1.5).round() as u32).clamp(320, 3840);
 
-            match backend.render_page(
+            match backend.render_page_with_password(
                 session_snapshot.id,
                 &session_snapshot.path,
+                session_snapshot.password.as_deref(),
                 page_idx,
                 render_px_width,
                 rot,
@@ -1547,12 +2378,24 @@ impl FerroPdfApp {
             .width(Length::Fill)
             .height(Length::Fill);
 
+        if self.pending_encrypted_path.is_some() {
+            root = root.push(self.view_unlock_bar());
+        }
+
         if self.show_search_bar && self.session.is_some() {
             root = root.push(self.view_search_bar());
         }
 
         if self.show_annot_bar && self.session.is_some() {
             root = root.push(self.view_annot_bar());
+        }
+
+        if self.show_tools_bar && self.session.is_some() {
+            root = root.push(self.view_tools_bar());
+        }
+
+        if self.show_encrypt_bar && self.session.is_some() {
+            root = root.push(self.view_encrypt_bar());
         }
 
         root = root.push(self.view_workspace()).push(self.view_statusbar());
@@ -1562,6 +2405,7 @@ impl FerroPdfApp {
     fn view_toolbar(&self) -> Element<'_, Message> {
         let mut left = row![
             toolbar_btn("Apri PDF", Some(Message::OpenFileDialog), true),
+            toolbar_btn("Da Immagini", Some(Message::ImportImagesToPdfDialog), false),
             toolbar_btn("Demo", Some(Message::CreateAndOpenSample), false),
         ]
         .spacing(6)
@@ -1587,9 +2431,14 @@ impl FerroPdfApp {
                     self.show_search_bar,
                 ))
                 .push(toolbar_btn(
-                    "Annota",
+                    "Modifica",
                     Some(Message::ToggleAnnotBar),
                     self.show_annot_bar,
+                ))
+                .push(toolbar_btn(
+                    "Strumenti",
+                    Some(Message::ToggleToolsBar),
+                    self.show_tools_bar,
                 ));
 
             if detected_count > 0 {
@@ -1732,6 +2581,17 @@ impl FerroPdfApp {
                 Some(Message::SelectTool(ActiveTool::TextBox)),
                 self.active_tool == ActiveTool::TextBox,
             ),
+            toolbar_btn(
+                "Modifica Testo",
+                Some(Message::SelectTool(ActiveTool::EditText)),
+                self.active_tool == ActiveTool::EditText,
+            ),
+            toolbar_btn("Immagine", Some(Message::PickInsertImage), false),
+            toolbar_btn(
+                "Oscura",
+                Some(Message::SelectTool(ActiveTool::Redact)),
+                self.active_tool == ActiveTool::Redact,
+            ),
             divider(),
             text("Colore:")
                 .size(12)
@@ -1762,6 +2622,18 @@ impl FerroPdfApp {
                 .push(toolbar_btn("A+", Some(Message::FontSizeLarger), false));
         }
 
+        if self
+            .session
+            .as_ref()
+            .is_some_and(DocumentSession::has_pending_redactions)
+        {
+            bar = bar.push(divider()).push(toolbar_btn(
+                "Applica Redazione...",
+                Some(Message::ApplyRedactionsDialog),
+                true,
+            ));
+        }
+
         bar = bar
             .push(divider())
             .push(toolbar_btn(
@@ -1770,17 +2642,180 @@ impl FerroPdfApp {
                 false,
             ))
             .push(space::horizontal())
-            .push(
-                text(self.active_tool.hint())
-                    .size(12)
-                    .color(Color::from_rgb8(152, 162, 178)),
-            )
             .push(toolbar_btn("✕", Some(Message::ToggleAnnotBar), false));
 
         container(bar)
             .width(Length::Fill)
             .height(Length::Fixed(40.0))
             .padding([4, 12])
+            .center_y(Length::Fixed(40.0))
+            .style(searchbar_style)
+            .into()
+    }
+
+    fn view_tools_bar(&self) -> Element<'_, Message> {
+        let is_encrypted = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.metadata.is_encrypted);
+        let ocr_label = if self.ocr_running {
+            "OCR in corso..."
+        } else {
+            "OCR Offline (Ricercabile)"
+        };
+
+        let mut bar = row![
+            toolbar_btn(
+                "Cifra AES-256",
+                Some(Message::ToggleEncryptBar),
+                self.show_encrypt_bar,
+            ),
+            toolbar_btn(
+                "Rimuovi Password",
+                is_encrypted.then_some(Message::DecryptPdfDialog),
+                false,
+            ),
+            toolbar_btn("Sanitize Metadati", Some(Message::SanitizePdfDialog), false),
+            divider(),
+            toolbar_btn("Ottimizza PDF", Some(Message::OptimizePdfDialog), false),
+            divider(),
+            toolbar_btn(
+                "Esporta PNG",
+                Some(Message::ExportImagesDialog(ExportImageFormat::Png)),
+                false,
+            ),
+            toolbar_btn(
+                "JPEG",
+                Some(Message::ExportImagesDialog(ExportImageFormat::Jpeg)),
+                false,
+            ),
+            toolbar_btn(
+                "TIFF",
+                Some(Message::ExportImagesDialog(ExportImageFormat::Tiff)),
+                false,
+            ),
+            toolbar_btn("TXT", Some(Message::ExportTextDialog), false),
+            divider(),
+            toolbar_btn(
+                ocr_label,
+                (!self.ocr_running).then_some(Message::RunOfflineOcrDialog),
+                false,
+            ),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center);
+
+        bar = bar.push(space::horizontal()).push(toolbar_btn(
+            "✕",
+            Some(Message::ToggleToolsBar),
+            false,
+        ));
+
+        container(bar)
+            .width(Length::Fill)
+            .height(Length::Fixed(40.0))
+            .padding([4, 12])
+            .center_y(Length::Fixed(40.0))
+            .style(searchbar_style)
+            .into()
+    }
+
+    fn view_encrypt_bar(&self) -> Element<'_, Message> {
+        let bar = row![
+            text("AES-256:")
+                .size(12)
+                .color(Color::from_rgb8(215, 222, 232)),
+            text_input("Password apertura (utente)...", &self.encrypt_user_pw)
+                .secure(true)
+                .on_input(Message::EncryptUserPwChanged)
+                .padding([4, 8])
+                .size(12)
+                .width(Length::Fixed(185.0)),
+            text_input("Password permessi (opzionale)...", &self.encrypt_owner_pw)
+                .secure(true)
+                .on_input(Message::EncryptOwnerPwChanged)
+                .padding([4, 8])
+                .size(12)
+                .width(Length::Fixed(190.0)),
+            toolbar_btn(
+                if self.encrypt_allow_print {
+                    "✓ Stampa"
+                } else {
+                    "✕ Stampa"
+                },
+                Some(Message::ToggleEncryptPrint),
+                self.encrypt_allow_print,
+            ),
+            toolbar_btn(
+                if self.encrypt_allow_copy {
+                    "✓ Copia"
+                } else {
+                    "✕ Copia"
+                },
+                Some(Message::ToggleEncryptCopy),
+                self.encrypt_allow_copy,
+            ),
+            toolbar_btn(
+                if self.encrypt_allow_modify {
+                    "✓ Modifica"
+                } else {
+                    "✕ Modifica"
+                },
+                Some(Message::ToggleEncryptModify),
+                self.encrypt_allow_modify,
+            ),
+            toolbar_btn(
+                "Salva PDF Cifrato...",
+                Some(Message::SaveEncryptedPdfDialog),
+                true,
+            ),
+            space::horizontal(),
+            toolbar_btn("✕", Some(Message::ToggleEncryptBar), false),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        container(bar)
+            .width(Length::Fill)
+            .height(Length::Fixed(40.0))
+            .padding([4, 12])
+            .center_y(Length::Fixed(40.0))
+            .style(searchbar_style)
+            .into()
+    }
+
+    fn view_unlock_bar(&self) -> Element<'_, Message> {
+        let name = self
+            .pending_encrypted_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("PDF cifrato");
+        let bar = row![
+            text(format!("🔒 {name} richiede password:"))
+                .size(13)
+                .color(Color::from_rgb8(236, 212, 160)),
+            text_input(
+                "Inserisci password e premi Invio...",
+                &self.unlock_password_input
+            )
+            .secure(true)
+            .on_input(Message::UnlockPasswordChanged)
+            .on_submit(Message::SubmitUnlockPassword)
+            .padding([5, 10])
+            .size(13)
+            .width(Length::Fixed(240.0)),
+            toolbar_btn("Sblocca", Some(Message::SubmitUnlockPassword), true),
+            toolbar_btn("Annulla", Some(Message::CancelUnlockPassword), false),
+            space::horizontal(),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        container(bar)
+            .width(Length::Fill)
+            .height(Length::Fixed(40.0))
+            .padding([4, 14])
             .center_y(Length::Fixed(40.0))
             .style(searchbar_style)
             .into()
@@ -1805,6 +2840,7 @@ impl FerroPdfApp {
                 .size(13)
                 .color(Color::from_rgb8(180, 188, 202)),
             text_input("Inserisci testo e premi Invio...", &self.search_query)
+                .id(search_input_id())
                 .on_input(Message::SearchQueryChanged)
                 .on_submit(Message::ExecuteSearch)
                 .padding([5, 10])
@@ -1844,7 +2880,11 @@ impl FerroPdfApp {
             return self.view_empty_state();
         };
 
-        let interactive = self.active_tool != ActiveTool::PanSelect;
+        let interactive = !matches!(
+            self.active_tool,
+            ActiveTool::PanSelect | ActiveTool::EditText
+        );
+        let edit_text_mode = self.active_tool == ActiveTool::EditText;
 
         let canvas_content: Element<'_, Message> = if !self.rendered_pages.is_empty() {
             let mut pages_col = column![]
@@ -1863,6 +2903,11 @@ impl FerroPdfApp {
                             .get(&item.page_index)
                             .map(|s| s.form_fields.as_slice())
                             .unwrap_or(&[]);
+                        let text_blocks = self
+                            .page_structures
+                            .get(&item.page_index)
+                            .map(|s| s.text_blocks.as_slice())
+                            .unwrap_or(&[]);
                         let is_dragging = self
                             .active_drag
                             .as_ref()
@@ -1875,9 +2920,12 @@ impl FerroPdfApp {
                             item,
                             session.page_count(),
                             interactive,
+                            edit_text_mode,
                             is_dragging,
-                            self.show_forms && !interactive,
+                            self.show_forms && !interactive && !edit_text_mode,
                             &page_annots,
+                            &self.image_annot_handles,
+                            text_blocks,
                             fields,
                             &session.form_values,
                             session.zoom,
@@ -1893,6 +2941,11 @@ impl FerroPdfApp {
                         .get(&item.page_index)
                         .map(|s| s.form_fields.as_slice())
                         .unwrap_or(&[]);
+                    let text_blocks = self
+                        .page_structures
+                        .get(&item.page_index)
+                        .map(|s| s.text_blocks.as_slice())
+                        .unwrap_or(&[]);
                     let is_dragging = self
                         .active_drag
                         .as_ref()
@@ -1905,9 +2958,12 @@ impl FerroPdfApp {
                         item,
                         session.page_count(),
                         interactive,
+                        edit_text_mode,
                         is_dragging,
-                        self.show_forms && !interactive,
+                        self.show_forms && !interactive && !edit_text_mode,
                         &page_annots,
+                        &self.image_annot_handles,
+                        text_blocks,
                         fields,
                         &session.form_values,
                         session.zoom,
@@ -1915,7 +2971,12 @@ impl FerroPdfApp {
                 }
             }
 
-            scrollable(pages_col)
+            let mut wheel_guard = mouse_area(pages_col);
+            if self.ctrl_pressed {
+                wheel_guard = wheel_guard.on_scroll(Message::CtrlWheelZoom);
+            }
+
+            scrollable(wheel_guard)
                 .id(workspace_scroll_id())
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -2155,9 +3216,12 @@ fn render_page_card<'a>(
     item: &'a RenderedPageItem,
     total_pages: usize,
     interactive: bool,
+    edit_text_mode: bool,
     is_dragging: bool,
     show_forms: bool,
     page_annots: &[PageAnnotation],
+    image_handles: &'a HashMap<u64, image::Handle>,
+    text_blocks: &[EditableTextBlock],
     form_fields: &[DetectedFormField],
     form_values: &HashMap<String, String>,
     zoom: f32,
@@ -2276,7 +3340,136 @@ fn render_page_card<'a>(
                         .y((vp.y * h).clamp(4.0, (h - 68.0).max(4.0))),
                 );
             }
+            AnnotationKind::Image {
+                rect,
+                rgba,
+                width,
+                height,
+                ..
+            } => {
+                let vr = rotate_rect(*rect, rot);
+                let x_px = (vr.x0 * w).clamp(0.0, (w - 24.0).max(0.0));
+                let y_px = (vr.y0 * h).clamp(0.0, (h - 24.0).max(0.0));
+                let iw = (vr.width() * w).max(28.0).min((w - x_px).max(28.0));
+                let ih = (vr.height() * h).max(24.0).min((h - y_px).max(24.0));
+                let handle = image_handles.get(&ann_id).cloned().unwrap_or_else(|| {
+                    image::Handle::from_rgba(*width, *height, rgba.as_ref().clone())
+                });
+
+                let img_view = container(
+                    image(handle)
+                        .width(Length::Fixed(iw))
+                        .height(Length::Fixed(ih)),
+                )
+                .style(|_theme| container::Style {
+                    border: Border {
+                        color: Color::from_rgba(0.18, 0.56, 0.96, 0.72),
+                        width: 1.0,
+                        radius: 2.0.into(),
+                    },
+                    ..Default::default()
+                });
+
+                let move_grip = mouse_area(grip_badge("⋮⋮", Color::from_rgb8(36, 114, 242)))
+                    .on_press(Message::StartMoveAnnotation(page_idx, ann_id));
+                let resize_grip = mouse_area(grip_badge("↔", Color::from_rgb8(36, 114, 242)))
+                    .on_press(Message::StartResizeAnnotation(page_idx, ann_id));
+                let del_btn = small_delete_btn(ann_id, page_idx);
+                let controls = row![move_grip, resize_grip, del_btn].spacing(2);
+
+                page_stack = page_stack.push(pin(img_view).x(x_px).y(y_px));
+                page_stack = page_stack.push(
+                    pin(controls)
+                        .x(x_px.clamp(2.0, (w - 64.0).max(2.0)))
+                        .y((y_px - 18.0).max(2.0)),
+                );
+            }
+            AnnotationKind::TextReplace {
+                rect,
+                new_text,
+                font_size_pt,
+                color,
+                ..
+            } => {
+                let (r, g, b) = color.rgb_u8();
+                let vr = rotate_rect(*rect, rot);
+                let x_px = (vr.x0 * w).clamp(2.0, (w - 30.0).max(2.0));
+                let y_px = (vr.y0 * h).clamp(2.0, (h - 20.0).max(2.0));
+                let box_w = (vr.width() * w).max(90.0).min((w - x_px - 36.0).max(90.0));
+                let px_size = (font_size_pt * 1.2 * zoom).clamp(10.0, 44.0);
+
+                let move_grip = mouse_area(grip_badge("⋮⋮", Color::from_rgb8(217, 83, 47)))
+                    .on_press(Message::StartMoveAnnotation(page_idx, ann_id));
+                let input = text_input("Modifica testo...", new_text)
+                    .id(annot_input_id(ann_id))
+                    .on_input(move |s| Message::AnnotationTextChanged(ann_id, s))
+                    .size(px_size)
+                    .padding([1.0, 4.0])
+                    .width(Length::Fixed(box_w))
+                    .style(move |_theme, status| textbox_input_style(status, r, g, b));
+                let del_btn = small_delete_btn(ann_id, page_idx);
+
+                let widget_row = row![move_grip, input, del_btn]
+                    .spacing(2)
+                    .align_y(Alignment::Center);
+                page_stack = page_stack.push(pin(widget_row).x((x_px - 16.0).max(2.0)).y(y_px));
+            }
+            AnnotationKind::Redaction { rect } => {
+                let vr = rotate_rect(*rect, rot);
+                let del_btn = small_delete_btn(ann_id, page_idx);
+                page_stack = page_stack.push(
+                    pin(del_btn)
+                        .x((vr.x1 * w - 18.0).clamp(2.0, (w - 22.0).max(2.0)))
+                        .y((vr.y0 * h).clamp(2.0, (h - 20.0).max(2.0))),
+                );
+            }
             AnnotationKind::Highlight { .. } | AnnotationKind::Ink { .. } => {}
+        }
+    }
+
+    // Layer 2a-bis: In M4 `EditText` mode, show clickable outlines on existing PDF text blocks.
+    if edit_text_mode {
+        for block in text_blocks {
+            let already_replaced = page_annots.iter().any(|a| match a.kind {
+                AnnotationKind::TextReplace { rect, .. } => rect.overlap_ratio(block.rect) > 0.5,
+                _ => false,
+            });
+            if already_replaced {
+                continue;
+            }
+            let vr = rotate_rect(block.rect, rot);
+            let x_px = (vr.x0 * w).clamp(0.0, (w - 16.0).max(0.0));
+            let y_px = (vr.y0 * h).clamp(0.0, (h - 12.0).max(0.0));
+            let bw = (vr.width() * w).max(18.0).min((w - x_px).max(18.0));
+            let bh = (vr.height() * h).max(12.0).min((h - y_px).max(12.0));
+            let block_id = block.id.clone();
+
+            let hit_btn = button(space().width(Length::Fixed(bw)).height(Length::Fixed(bh)))
+                .padding(0)
+                .style(|_theme, status| {
+                    let hovered = matches!(status, button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if hovered {
+                            Color::from_rgba(0.95, 0.55, 0.16, 0.24)
+                        } else {
+                            Color::from_rgba(0.95, 0.55, 0.16, 0.07)
+                        })),
+                        border: Border {
+                            color: Color::from_rgba(
+                                0.88,
+                                0.42,
+                                0.14,
+                                if hovered { 0.90 } else { 0.42 },
+                            ),
+                            width: if hovered { 1.4 } else { 0.8 },
+                            radius: 2.0.into(),
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::StartEditTextBlock(page_idx, block_id));
+
+            page_stack = page_stack.push(pin(hit_btn).x(x_px).y(y_px));
         }
     }
 
@@ -2555,11 +3748,81 @@ fn map_kind_for_rotation(kind: &AnnotationKind, rot_deg: u16) -> AnnotationKind 
             font_size_pt: *font_size_pt,
             color: *color,
         },
+        AnnotationKind::Image {
+            rect,
+            rgba,
+            width,
+            height,
+            raw_bytes,
+            format_ext,
+        } => AnnotationKind::Image {
+            rect: rotate_rect(*rect, rot_deg),
+            rgba: Arc::clone(rgba),
+            width: *width,
+            height: *height,
+            raw_bytes: Arc::clone(raw_bytes),
+            format_ext: format_ext.clone(),
+        },
+        AnnotationKind::TextReplace {
+            rect,
+            original_text,
+            new_text,
+            font_size_pt,
+            color,
+        } => AnnotationKind::TextReplace {
+            rect: rotate_rect(*rect, rot_deg),
+            original_text: original_text.clone(),
+            new_text: new_text.clone(),
+            font_size_pt: *font_size_pt,
+            color: *color,
+        },
+        AnnotationKind::Redaction { rect } => AnnotationKind::Redaction {
+            rect: rotate_rect(*rect, rot_deg),
+        },
     }
 }
 
 fn workspace_scroll_id() -> iced::widget::Id {
     iced::widget::Id::new("workspace_pdf_scroll")
+}
+
+fn search_input_id() -> iced::widget::Id {
+    iced::widget::Id::new("search_bar_input")
+}
+
+/// Maps standard `Ctrl` (or `Cmd` on macOS) keyboard shortcuts to UI messages.
+/// Handles both Italian and US layouts as well as Numpad `+` / `-` / `0`.
+fn map_command_shortcut(
+    key: &iced::keyboard::Key,
+    modified_key: &iced::keyboard::Key,
+    physical_key: iced::keyboard::key::Physical,
+) -> Option<Message> {
+    use iced::keyboard::Key;
+    use iced::keyboard::key::{Code, Physical};
+
+    if matches!(physical_key, Physical::Code(Code::NumpadAdd)) {
+        return Some(Message::ZoomIn);
+    }
+    if matches!(physical_key, Physical::Code(Code::NumpadSubtract)) {
+        return Some(Message::ZoomOut);
+    }
+    if matches!(physical_key, Physical::Code(Code::Numpad0)) {
+        return Some(Message::ZoomReset);
+    }
+
+    for k in [modified_key, key] {
+        if let Key::Character(c) = k {
+            match c.as_str() {
+                "+" | "=" => return Some(Message::ZoomIn),
+                "-" | "_" => return Some(Message::ZoomOut),
+                "0" => return Some(Message::ZoomReset),
+                "f" | "F" => return Some(Message::OpenSearchBar),
+                _ => {}
+            }
+        }
+    }
+
+    None
 }
 
 fn collect_search_highlights_for_page(

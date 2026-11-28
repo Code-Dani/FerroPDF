@@ -3,6 +3,26 @@
 Tutte le modifiche rilevanti a **FerroPDF** sono documentate in questo file.
 Il formato segue [Keep a Changelog](https://keepachangelog.com/it/1.1.0/) e il progetto adotta [Semantic Versioning](https://semver.org/) sincronizzato con Windows PE Assembly Versioning (`MAJOR.MINOR.PATCH.0`).
 
+## [1.3.0] - 2026-11-25
+
+### Aggiunto
+- **Milestone M4 — Editing Contenuti & Redazione Reale (`ferropdf-core`, `ferropdf-struct`, `ferropdf-ui`, `ferropdf-cli`)**:
+  - **Inserimento, Spostamento e Ridimensionamento Immagini**: supporto PNG (con preservazione trasparenza `/SMask`), JPEG (`/DCTDecode` lossless passthrough), TIFF, BMP e WebP con maniglie interattive `⋮⋮` / `↔` / `✕` in UI e sottocomando CLI `insert-image`.
+  - **Modifica Blocchi Testo Esistenti**: rilevamento automatico dei blocchi di testo (`EditableTextBlock`), editing inline su pagina in UI (`Modifica Testo`) con rimozione chirurgica degli operatori testo sottostanti e sostituzione batch via CLI `replace-text`.
+  - **Redazione Irreversibile (`Oscura` / `redact`)**: rimozione effettiva dallo stream PDF dei glifi (`Tj`/`TJ`/`'`/`"`), scrubbing a nero dei pixel delle immagini XObject sottostanti, rimozione di annotazioni/widget nell'area oscurata, barra nera opaca permanente e sanitize automatico dei metadati.
+- **Milestone M6 — Sicurezza, Ottimizzazione, Export/Import & OCR Offline**:
+  - **Cifratura AES-256 (PDF 2.0) e AES-128** con password apertura/proprietario e permessi granulari (`Stampa`, `Copia`, `Modifica`), decifratura (`decrypt`) e barra inline di sblocco password per aprire PDF cifrati in GUI (password mantenuta solo in RAM).
+  - **Sanitize Metadati (`sanitize`)**: rimozione `/Info`, stream XMP `/Metadata`, `/PieceInfo`, `/JavaScript`/`/JS`/`/OpenAction`/`/AA` e pruning oggetti orfani.
+  - **Ottimizzazione & Compressione PDF (`optimize`)**: garbage collection oggetti, ricampionamento/ricompressione JPEG adattiva delle immagini XObject sovradimensionate, compressione Flate e Object/XRef Streams PDF 1.5+.
+  - **Export & Import (`export-images`, `export-text`, `import-images`)**: esportazione pagine in PNG, JPEG, TIFF (DPI configurabile) e testo `.txt`; creazione PDF multipagina da una o più immagini.
+  - **OCR Offline Deterministico (Zero AI generativa)**: motore nativo Windows **`Windows.Media.Ocr`** (firmato Microsoft, 100% offline, zero download modelli) con estrazione testo e iniezione di **layer testo invisibile ricercabile (`3 Tr`)** per rendere ricercabili (`Ctrl+F`) i PDF scansionati.
+- **Scorciatoie Zoom & Ricerca (`ferropdf-ui`)**: supporto nativo `Ctrl + Rotella Mouse` (zoom fluido senza scorrimento pagina), `Ctrl + +` / `Ctrl + =` / `Ctrl + Numpad+` (zoom avanti), `Ctrl + -` / `Ctrl + Numpad-` (zoom indietro), `Ctrl + 0` (reset 100%) e `Ctrl + F` (ricerca con focus automatico, `Esc` per chiudere).
+- **Hardening Windows Security & Firma Digitale Gratuita**:
+  - Rimosso completamente lo spawn nascosto di `reg.exe` / `explorer.exe` in `default_pdf.rs`, sostituito da **API Win32 native** (`RegOpenKeyExW`, `RegCreateKeyExW`, `RegSetValueExW`, `ShellExecuteW`) per prevenire falsi positivi di Windows Defender.
+  - Incorporato **Windows Application Manifest** (`asInvoker`, Windows 10/11, `PerMonitorV2` DPI) in `ferropdf.exe` e `ferropdf-cli.exe`.
+  - Aggiunta opzione `-TrustLocalCert` a `scripts/package-release.ps1` per firma locale gratuita attendibile sul proprio PC (`Cert:\CurrentUser\Root` + `TrustedPublisher`).
+  - Integrata firma gratuita open-source **SignPath Foundation** in `.github/workflows/release.yml` con policy dedicata in `SECURITY.md`.
+
 ## [1.2.0] - 2026-11-14
 
 ### Aggiunto

@@ -10,6 +10,8 @@ description = "Pure-Rust structural PDF manipulation (merge, split, rotate, insp
 
 [dependencies]
 ferropdf-core = { path = "../ferropdf-core" }
+getrandom.workspace = true
+image.workspace = true
 lopdf.workspace = true
 thiserror.workspace = true
 

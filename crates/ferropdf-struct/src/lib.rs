@@ -1,14 +1,31 @@
 //! Pure-Rust structural PDF manipulation built on `lopdf`.
 
+pub mod content_edit;
+pub mod images_pdf;
+pub mod optimize;
+pub mod security;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ferropdf_core::{
-    AnnotationKind, DetectedFormField, DocumentMetadata, FormFieldKind, PageAnnotation,
+    AnnotationKind, DetectedFormField, DocumentMetadata, FormFieldKind, NormalizedRect,
+    PageAnnotation,
 };
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use thiserror::Error;
+
+pub use content_edit::{
+    RedactionSummary, apply_redactions_to_pdf, embed_ocr_text_layer, insert_image_into_pdf,
+    replace_text_in_pdf,
+};
+pub use images_pdf::{attach_page_xobject, embed_image_xobject, images_to_pdf};
+pub use optimize::{OptimizeOptions, OptimizeSummary, optimize_pdf};
+pub use security::{
+    EncryptionAlgorithm, EncryptionOptions, PdfPermissions, SanitizeOptions, SanitizeSummary,
+    decrypt_pdf, encrypt_pdf, sanitize_document, sanitize_pdf,
+};
 
 /// Errors raised during structural PDF inspection or rewriting.
 #[derive(Debug, Error)]
@@ -382,7 +399,7 @@ pub fn create_sample_pdf(output: &Path, num_pages: usize, title: &str) -> Result
 
 /// Encodes a UTF-8 string into Windows-1252 (`WinAnsiEncoding`) bytes so Type1 PDF fonts
 /// render European accented characters (e.g. `à è é ì ò ù`) accurately.
-fn to_winansi_bytes(text: &str) -> Vec<u8> {
+pub(crate) fn to_winansi_bytes(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     for ch in text.chars() {
         let b = match ch {
@@ -422,8 +439,8 @@ fn to_winansi_bytes(text: &str) -> Vec<u8> {
     out
 }
 
-/// Permanently writes page annotations (drawings, highlights, sticky notes, text),
-/// filled form fields, and view rotations into a PDF document and saves it to `output`.
+/// Permanently writes page annotations (drawings, highlights, sticky notes, text, images,
+/// text replacements, redactions), filled form fields, and view rotations into a PDF document.
 pub fn apply_annotations_to_pdf(
     input: &Path,
     output: &Path,
@@ -431,7 +448,29 @@ pub fn apply_annotations_to_pdf(
     filled_forms: &[(DetectedFormField, String)],
     page_rotations: &[u16],
 ) -> Result<usize, StructError> {
+    apply_annotations_to_pdf_with_password(
+        input,
+        output,
+        annotations,
+        filled_forms,
+        page_rotations,
+        None,
+    )
+}
+
+/// Password-aware variant of [`apply_annotations_to_pdf`].
+pub fn apply_annotations_to_pdf_with_password(
+    input: &Path,
+    output: &Path,
+    annotations: &[PageAnnotation],
+    filled_forms: &[(DetectedFormField, String)],
+    page_rotations: &[u16],
+    password: Option<&str>,
+) -> Result<usize, StructError> {
     let mut doc = Document::load(input)?;
+    if doc.is_encrypted() {
+        doc.decrypt(password.unwrap_or(""))?;
+    }
     let all_pages = doc.get_pages();
 
     let font_reg = doc.add_object(dictionary! {
@@ -661,6 +700,55 @@ pub fn apply_annotations_to_pdf(
                     ops.push(Operation::new("ET", vec![]));
                     ops.push(Operation::new("Q", vec![]));
                 }
+                AnnotationKind::Image {
+                    rect, raw_bytes, ..
+                } => {
+                    if let Ok((img_id, _, _)) = embed_image_xobject(&mut doc, raw_bytes) {
+                        let xobj_name = format!("ImFP{}", img_id.0);
+                        attach_page_xobject(&mut doc, page_id, &xobj_name, img_id);
+                        let ix0 = mx0 + rect.x0 * pw;
+                        let ix1 = mx0 + rect.x1 * pw;
+                        let iy0 = my0 + (1.0 - rect.y1) * ph;
+                        let iy1 = my0 + (1.0 - rect.y0) * ph;
+                        ops.push(Operation::new("q", vec![]));
+                        ops.push(Operation::new(
+                            "cm",
+                            vec![
+                                (ix1 - ix0).max(4.0).into(),
+                                0.into(),
+                                0.into(),
+                                (iy1 - iy0).max(4.0).into(),
+                                ix0.into(),
+                                iy0.into(),
+                            ],
+                        ));
+                        ops.push(Operation::new(
+                            "Do",
+                            vec![Object::Name(xobj_name.as_bytes().to_vec())],
+                        ));
+                        ops.push(Operation::new("Q", vec![]));
+                    }
+                }
+                AnnotationKind::TextReplace {
+                    rect,
+                    new_text,
+                    font_size_pt,
+                    color,
+                    ..
+                } => {
+                    content_edit::apply_text_replacement_region(
+                        &mut doc,
+                        page_id,
+                        *rect,
+                        new_text,
+                        *font_size_pt,
+                        *color,
+                        &mut ops,
+                    )?;
+                }
+                AnnotationKind::Redaction { .. } => {
+                    // Applied cleanly as a final irreversible pass below.
+                }
             }
         }
 
@@ -783,12 +871,23 @@ pub fn apply_annotations_to_pdf(
         }
     }
 
+    let pending_redactions: Vec<(usize, NormalizedRect)> = annotations
+        .iter()
+        .filter_map(|a| match a.kind {
+            AnnotationKind::Redaction { rect } => Some((a.page_index, rect)),
+            _ => None,
+        })
+        .collect();
+    if !pending_redactions.is_empty() {
+        let _ = content_edit::apply_redactions_to_document(&mut doc, &pending_redactions, false)?;
+    }
+
     doc.compress();
     doc.save(output)?;
     Ok(applied_count)
 }
 
-fn get_page_media_box(doc: &Document, page_id: ObjectId) -> (f32, f32, f32, f32) {
+pub(crate) fn get_page_media_box(doc: &Document, page_id: ObjectId) -> (f32, f32, f32, f32) {
     let mut current_id = Some(page_id);
     for _ in 0..8 {
         let Some(id) = current_id else {
@@ -814,7 +913,7 @@ fn get_page_media_box(doc: &Document, page_id: ObjectId) -> (f32, f32, f32, f32)
     (0.0, 0.0, 595.0, 842.0)
 }
 
-fn obj_to_f32(obj: &Object) -> Option<f32> {
+pub(crate) fn obj_to_f32(obj: &Object) -> Option<f32> {
     match obj {
         Object::Integer(i) => Some(*i as f32),
         Object::Real(f) => Some(*f),
@@ -822,7 +921,7 @@ fn obj_to_f32(obj: &Object) -> Option<f32> {
     }
 }
 
-fn ensure_page_fonts(
+pub(crate) fn ensure_page_fonts(
     doc: &mut Document,
     page_id: ObjectId,
     font_reg: ObjectId,
@@ -1012,5 +1111,216 @@ mod tests {
 
         let _ = std::fs::remove_file(src);
         let _ = std::fs::remove_file(dst);
+    }
+
+    #[test]
+    fn m4_irreversible_redaction_strips_text_and_scrubs_image_pixels() {
+        use ferropdf_core::NormalizedRect;
+        use image::{Rgba, RgbaImage};
+
+        let src = temp_path("redact_src.pdf");
+        let with_img = temp_path("redact_img.pdf");
+        let redacted = temp_path("redact_done.pdf");
+        let png_path = temp_path("redact_patch.png");
+
+        // Create a PDF containing a secret title in the top banner.
+        create_sample_pdf(&src, 1, "DATO_SEGRETO_999").expect("create sample");
+
+        // Also insert a bright red 32x32 PNG in the bottom-left corner.
+        let mut rgba = RgbaImage::new(32, 32);
+        for p in rgba.pixels_mut() {
+            *p = Rgba([240, 20, 20, 255]);
+        }
+        rgba.save(&png_path).expect("save png");
+
+        insert_image_into_pdf(
+            &src,
+            &with_img,
+            1,
+            &png_path,
+            NormalizedRect::new(0.10, 0.70, 0.40, 0.90),
+            None,
+        )
+        .expect("insert image");
+
+        // Redact both the banner text (top area y: 0.05..0.16) and the inserted image (y: 0.70..0.90).
+        let summary = apply_redactions_to_pdf(
+            &with_img,
+            &redacted,
+            &[
+                (0, NormalizedRect::new(0.05, 0.05, 0.95, 0.16)),
+                (0, NormalizedRect::new(0.10, 0.70, 0.40, 0.90)),
+            ],
+            true,
+            None,
+        )
+        .expect("apply redactions");
+
+        assert_eq!(summary.regions_redacted, 2);
+        assert!(summary.text_ops_stripped >= 1);
+        assert!(summary.images_scrubbed >= 1);
+
+        // Verify the secret text cannot be extracted OR found in any decompressed content stream!
+        let doc = Document::load(&redacted).expect("load redacted");
+        let extracted = doc.extract_text(&[1]).unwrap_or_default();
+        assert!(
+            !extracted.contains("DATO_SEGRETO_999"),
+            "Secret text survived extraction: {extracted}"
+        );
+        let page_id = *doc.get_pages().get(&1).expect("page 1");
+        let content_bytes = doc.get_page_content(page_id);
+        let raw_text = String::from_utf8_lossy(&content_bytes);
+        assert!(
+            !raw_text.contains("DATO_SEGRETO_999"),
+            "Secret text survived in raw content stream!"
+        );
+        // Metadata must also have been sanitized (Info removed).
+        assert!(doc.trailer.get(b"Info").is_err());
+
+        for p in [src, with_img, redacted, png_path] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn m4_replace_text_and_image_smask() {
+        use image::{Rgba, RgbaImage};
+
+        let src = temp_path("replace_src.pdf");
+        let dst = temp_path("replace_dst.pdf");
+        let png_alpha = temp_path("alpha_logo.png");
+        let img_pdf = temp_path("alpha_out.pdf");
+
+        create_sample_pdf(&src, 1, "Titolo Originale").expect("sample");
+        let replaced = replace_text_in_pdf(&src, &dst, Some(1), "Originale", "Modificato", None)
+            .expect("replace text");
+        assert!(replaced >= 1);
+        let loaded = Document::load(&dst).expect("load replaced");
+        let text = loaded.extract_text(&[1]).unwrap_or_default();
+        assert!(text.contains("Modificato"), "got: {text}");
+
+        // Create a PNG with real semi-transparency and verify `/SMask` is created.
+        let mut rgba = RgbaImage::new(16, 16);
+        for (x, _, p) in rgba.enumerate_pixels_mut() {
+            *p = Rgba([30, 120, 220, if x < 8 { 0 } else { 255 }]);
+        }
+        rgba.save(&png_alpha).expect("save alpha png");
+        let pages =
+            images_to_pdf(std::slice::from_ref(&png_alpha), &img_pdf).expect("images_to_pdf");
+        assert_eq!(pages, 1);
+        let img_doc = Document::load(&img_pdf).expect("load img pdf");
+        let has_smask = img_doc
+            .objects
+            .values()
+            .any(|o| o.as_stream().map(|s| s.dict.has(b"SMask")).unwrap_or(false));
+        assert!(has_smask, "Transparent PNG should preserve /SMask");
+
+        for p in [src, dst, png_alpha, img_pdf] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn m6_encrypt_aes256_decrypt_sanitize_optimize_and_ocr_layer() {
+        use ferropdf_core::{NormalizedRect, OcrPageResult, OcrWord};
+        use image::{Rgb, RgbImage};
+
+        let src = temp_path("m6_src.pdf");
+        let enc256 = temp_path("m6_aes256.pdf");
+        let enc128 = temp_path("m6_aes128.pdf");
+        let dec = temp_path("m6_dec.pdf");
+        let san = temp_path("m6_san.pdf");
+        let big_img = temp_path("m6_big.png");
+        let big_pdf = temp_path("m6_big.pdf");
+        let opt_pdf = temp_path("m6_opt.pdf");
+        let ocr_pdf = temp_path("m6_ocr.pdf");
+
+        create_sample_pdf(&src, 2, "Test M6").expect("create");
+
+        // 1. AES-256 round-trip
+        let opts256 = EncryptionOptions::aes256("apri123".to_owned(), "owner456".to_owned());
+        encrypt_pdf(&src, &enc256, &opts256, None).expect("encrypt aes256");
+        let enc_info = inspect_pdf(&enc256).expect("inspect enc256");
+        assert!(enc_info.metadata.is_encrypted);
+        assert!(decrypt_pdf(&enc256, &dec, "wrong").is_err());
+        assert!(decrypt_pdf(&enc256, &dec, "apri123").expect("decrypt aes256"));
+        assert!(
+            !inspect_pdf(&dec)
+                .expect("inspect dec")
+                .metadata
+                .is_encrypted
+        );
+
+        // 2. AES-128 round-trip
+        let mut opts128 = EncryptionOptions::aes256("pass128".to_owned(), "own128".to_owned());
+        opts128.algorithm = EncryptionAlgorithm::Aes128;
+        encrypt_pdf(&src, &enc128, &opts128, None).expect("encrypt aes128");
+        assert!(decrypt_pdf(&enc128, &dec, "pass128").expect("decrypt aes128"));
+
+        // 3. Sanitize metadata
+        let san_summary =
+            sanitize_pdf(&src, &san, &SanitizeOptions::default(), None).expect("sanitize");
+        assert!(san_summary.info_removed);
+        let san_info = inspect_pdf(&san).expect("inspect sanitized");
+        assert!(san_info.metadata.title.is_none());
+
+        // 4. Optimize PDF with an oversized smooth RGB image
+        let mut rgb = RgbImage::new(1024, 1024);
+        for (x, y, p) in rgb.enumerate_pixels_mut() {
+            *p = Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8]);
+        }
+        rgb.save(&big_img).expect("save big png");
+        images_to_pdf(std::slice::from_ref(&big_img), &big_pdf).expect("images to pdf");
+        let opt_summary = optimize_pdf(
+            &big_pdf,
+            &opt_pdf,
+            &OptimizeOptions {
+                max_image_dpi: 96,
+                jpeg_quality: 75,
+                strip_metadata: true,
+            },
+            None,
+        )
+        .expect("optimize");
+        assert!(
+            opt_summary.optimized_bytes < opt_summary.original_bytes,
+            "expected size reduction: {} -> {}",
+            opt_summary.original_bytes,
+            opt_summary.optimized_bytes
+        );
+
+        // 5. Invisible OCR text layer injection (`3 Tr`)
+        let words = vec![
+            OcrWord {
+                text: "Fattura".to_owned(),
+                rect: NormalizedRect::new(0.10, 0.10, 0.25, 0.14),
+            },
+            OcrWord {
+                text: "2026".to_owned(),
+                rect: NormalizedRect::new(0.27, 0.10, 0.38, 0.14),
+            },
+        ];
+        let count = embed_ocr_text_layer(
+            &big_pdf,
+            &ocr_pdf,
+            &[OcrPageResult {
+                page_index: 0,
+                full_text: "Fattura 2026".to_owned(),
+                words,
+            }],
+            None,
+        )
+        .expect("embed ocr");
+        assert_eq!(count, 2);
+        let ocr_doc = Document::load(&ocr_pdf).expect("load ocr pdf");
+        let extracted = ocr_doc.extract_text(&[1]).unwrap_or_default();
+        assert!(extracted.contains("Fattura"), "got: {extracted}");
+        assert!(extracted.contains("2026"), "got: {extracted}");
+
+        for p in [
+            src, enc256, enc128, dec, san, big_img, big_pdf, opt_pdf, ocr_pdf,
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }

@@ -37,8 +37,8 @@
 | **Undo / Redo** | Command pattern deterministico (`CommandHistory`) per rotazioni e annotazioni | ✅ Disponibile |
 | **Annotazioni Zero-Flash** | Evidenziazione snappata sul testo (`/QuadPoints`), penna libera, note adesive e aggiunta testo | ✅ Disponibile |
 | **Compilazione Moduli** | AcroForm nativi + rilevamento automatico deterministico su PDF piatti (campi testo e checkbox) | ✅ Disponibile |
-| **Editing & Redaction** | Modifica blocchi testo/immagini + rimozione reale e irreversibile dallo stream PDF | 📋 M4 |
-| **Sicurezza & OCR Offline** | Cifratura AES-256, sanitize metadati, ottimizzatore, OCR deterministico offline | 📋 M6 |
+| **Editing & Redaction** | Inserimento/ridimensionamento immagini (`/SMask`), modifica blocchi testo + redazione irreversibile da stream e pixel | ✅ Disponibile (M4) |
+| **Sicurezza & OCR Offline** | Cifratura AES-256/128, apertura PDF cifrati, sanitize metadati, ottimizzatore, export PNG/JPEG/TIFF/TXT, import immagini, OCR offline deterministico (PDF ricercabili) | ✅ Disponibile (M6) |
 
 Consulta la roadmap dettagliata in [`docs/ROADMAP.md`](docs/ROADMAP.md).
 

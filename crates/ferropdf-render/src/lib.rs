@@ -1,12 +1,21 @@
-//! High-fidelity PDF rasterization, glyph extraction, and form field detection backed by Google PDFium.
+//! High-fidelity PDF rasterization, glyph extraction, form field detection, image/text export,
+//! and offline deterministic OCR backed by Google PDFium.
+
+pub mod ocr;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ferropdf_core::{
-    DetectedFormField, DocumentMetadata, FormFieldKind, NormalizedRect, PageCache, PageDimension,
-    RenderKey, RenderedBitmap, TextGlyphBox, find_search_highlight_rects,
+    DetectedFormField, DocumentMetadata, EditableTextBlock, FormFieldKind, NormalizedRect,
+    OcrPageResult, PageCache, PageDimension, RenderKey, RenderedBitmap, TextGlyphBox,
+    find_search_highlight_rects, group_glyphs_into_text_blocks,
 };
+use image::{DynamicImage, ImageFormat, RgbaImage};
+use pdfium_render::prelude::*;
+use thiserror::Error;
+
+pub use ocr::{OfflineOcrEngine, is_native_ocr_available, recognize_bitmap_offline};
 
 const MAX_PATH_OBJECTS_SCANNED: usize = 8_000;
 
@@ -15,10 +24,26 @@ pub type SearchOccurrenceRects = Vec<NormalizedRect>;
 /// Search results for a single page: `(page_index, occurrences)`.
 pub type PageSearchHits = (usize, Vec<SearchOccurrenceRects>);
 
-use pdfium_render::prelude::*;
-use thiserror::Error;
+/// Supported raster image formats for page export (M6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportImageFormat {
+    Png,
+    Jpeg,
+    Tiff,
+}
 
-/// Errors originating from the PDFium rendering backend.
+impl ExportImageFormat {
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Tiff => "tiff",
+        }
+    }
+}
+
+/// Errors originating from the PDFium rendering, export, and OCR backend.
 #[derive(Debug, Error)]
 pub enum RenderError {
     #[error(
@@ -28,6 +53,18 @@ pub enum RenderError {
 
     #[error("PDFium error: {0}")]
     Pdfium(#[from] PdfiumError),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("image encoding error: {0}")]
+    Image(String),
+
+    #[error("offline OCR unavailable: {0}")]
+    OcrUnavailable(String),
+
+    #[error("offline OCR failed: {0}")]
+    OcrFailed(String),
 
     #[error("page index {index} out of bounds (total pages: {total})")]
     PageOutOfBounds { index: usize, total: usize },
@@ -41,10 +78,11 @@ pub struct LoadedDocumentInfo {
     pub outline_titles: Vec<(String, Option<usize>)>,
 }
 
-/// Extracted text glyph geometry and detected fillable form fields for a single page.
+/// Extracted text glyph geometry, editable text blocks (M4), and detected fillable form fields.
 #[derive(Debug, Clone, Default)]
 pub struct PageStructureInfo {
     pub glyphs: Vec<TextGlyphBox>,
+    pub text_blocks: Vec<EditableTextBlock>,
     pub form_fields: Vec<DetectedFormField>,
 }
 
@@ -162,6 +200,19 @@ impl PdfiumBackend {
         target_width: u32,
         rotation_deg: u16,
     ) -> Result<RenderedBitmap, RenderError> {
+        self.render_page_with_password(doc_id, path, None, page_index, target_width, rotation_deg)
+    }
+
+    /// Password-aware variant of [`Self::render_page`].
+    pub fn render_page_with_password(
+        &self,
+        doc_id: u64,
+        path: &Path,
+        password: Option<&str>,
+        page_index: usize,
+        target_width: u32,
+        rotation_deg: u16,
+    ) -> Result<RenderedBitmap, RenderError> {
         let key = RenderKey {
             doc_id,
             page_index,
@@ -172,7 +223,7 @@ impl PdfiumBackend {
             return Ok(cached);
         }
 
-        let doc = self.pdfium.load_pdf_from_file(path, None)?;
+        let doc = self.pdfium.load_pdf_from_file(path, password)?;
         let page = load_page(&doc, page_index)?;
         let rendered = rasterize_pdf_page(&page, target_width, rotation_deg)?;
         self.cache.insert(key, rendered.clone());
@@ -189,6 +240,26 @@ impl PdfiumBackend {
         &self,
         doc_id: u64,
         path: &Path,
+        rotations: &[u16],
+        max_pages: usize,
+        target_width: u32,
+    ) -> Result<Vec<(usize, RenderedBitmap)>, RenderError> {
+        self.render_thumbnails_batch_with_password(
+            doc_id,
+            path,
+            None,
+            rotations,
+            max_pages,
+            target_width,
+        )
+    }
+
+    /// Password-aware variant of [`Self::render_thumbnails_batch`].
+    pub fn render_thumbnails_batch_with_password(
+        &self,
+        doc_id: u64,
+        path: &Path,
+        password: Option<&str>,
         rotations: &[u16],
         max_pages: usize,
         target_width: u32,
@@ -212,7 +283,7 @@ impl PdfiumBackend {
         }
 
         if !missing_indices.is_empty() {
-            let doc = self.pdfium.load_pdf_from_file(path, None)?;
+            let doc = self.pdfium.load_pdf_from_file(path, password)?;
             for (idx, rot, key) in missing_indices {
                 if let Ok(page) = load_page(&doc, idx)
                     && let Ok(rendered) = rasterize_pdf_page(&page, target_width, rot)
@@ -234,12 +305,22 @@ impl PdfiumBackend {
         path: &Path,
         query: &str,
     ) -> Result<Vec<PageSearchHits>, RenderError> {
+        self.search_document_highlights_with_password(path, None, query)
+    }
+
+    /// Password-aware variant of [`Self::search_document_highlights`].
+    pub fn search_document_highlights_with_password(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+        query: &str,
+    ) -> Result<Vec<PageSearchHits>, RenderError> {
         let needle_parts: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         if needle_parts.is_empty() {
             return Ok(Vec::new());
         }
 
-        let doc = self.pdfium.load_pdf_from_file(path, None)?;
+        let doc = self.pdfium.load_pdf_from_file(path, password)?;
         let total = usize::try_from(doc.pages().len()).unwrap_or(0);
         let mut hits = Vec::new();
 
@@ -274,19 +355,166 @@ impl PdfiumBackend {
 
     /// Extracts full plain text from a single page for search and copy operations.
     pub fn extract_page_text(&self, path: &Path, page_index: usize) -> Result<String, RenderError> {
-        let doc = self.pdfium.load_pdf_from_file(path, None)?;
+        self.extract_page_text_with_password(path, None, page_index)
+    }
+
+    /// Password-aware variant of [`Self::extract_page_text`].
+    pub fn extract_page_text_with_password(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+        page_index: usize,
+    ) -> Result<String, RenderError> {
+        let doc = self.pdfium.load_pdf_from_file(path, password)?;
         let page = load_page(&doc, page_index)?;
         Ok(page.text()?.all())
     }
 
-    /// Extracts exact normalized glyph boxes (for text-snapped highlighting) and detects both
+    /// Exports selected (or all) pages of a PDF as PNG, JPEG, or TIFF files inside `output_dir` (M6).
+    pub fn export_pages_as_images(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+        output_dir: &Path,
+        format: ExportImageFormat,
+        dpi: u32,
+        pages: Option<&[usize]>,
+    ) -> Result<Vec<PathBuf>, RenderError> {
+        std::fs::create_dir_all(output_dir)?;
+        let doc = self.pdfium.load_pdf_from_file(path, password)?;
+        let total = usize::try_from(doc.pages().len()).unwrap_or(0);
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("pagina");
+        let dpi_clamped = dpi.clamp(72, 600);
+
+        let indices: Vec<usize> = match pages {
+            Some(sel) if !sel.is_empty() => sel.to_vec(),
+            _ => (0..total).collect(),
+        };
+
+        let mut written = Vec::with_capacity(indices.len());
+        for page_idx in indices {
+            let page = load_page(&doc, page_idx)?;
+            let width_pt = page.width().value.max(72.0);
+            let target_w = ((width_pt / 72.0) * dpi_clamped as f32)
+                .round()
+                .clamp(128.0, 6400.0) as u32;
+            let bm = rasterize_pdf_page(&page, target_w, 0)?;
+            let Some(rgba_img) = RgbaImage::from_raw(bm.width, bm.height, bm.rgba.as_ref().clone())
+            else {
+                return Err(RenderError::Image(
+                    "impossibile costruire immagine RGBA dal bitmap PDFium".to_owned(),
+                ));
+            };
+
+            let out_file = output_dir.join(format!(
+                "{stem}_pag_{:03}.{}",
+                page_idx + 1,
+                format.extension()
+            ));
+            let dyn_img = DynamicImage::ImageRgba8(rgba_img);
+            match format {
+                ExportImageFormat::Png => dyn_img
+                    .save_with_format(&out_file, ImageFormat::Png)
+                    .map_err(|e| RenderError::Image(e.to_string()))?,
+                ExportImageFormat::Jpeg => DynamicImage::ImageRgb8(dyn_img.to_rgb8())
+                    .save_with_format(&out_file, ImageFormat::Jpeg)
+                    .map_err(|e| RenderError::Image(e.to_string()))?,
+                ExportImageFormat::Tiff => DynamicImage::ImageRgb8(dyn_img.to_rgb8())
+                    .save_with_format(&out_file, ImageFormat::Tiff)
+                    .map_err(|e| RenderError::Image(e.to_string()))?,
+            }
+            written.push(out_file);
+        }
+
+        Ok(written)
+    }
+
+    /// Exports the plain UTF-8 text of the entire PDF to `output_txt`, returning total pages exported (M6).
+    pub fn export_document_text(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+        output_txt: &Path,
+    ) -> Result<usize, RenderError> {
+        let doc = self.pdfium.load_pdf_from_file(path, password)?;
+        let total = usize::try_from(doc.pages().len()).unwrap_or(0);
+        let mut out = String::new();
+
+        for page_idx in 0..total {
+            if page_idx > 0 {
+                out.push_str("\n\n");
+            }
+            out.push_str(&format!("--- Pagina {} ---\n", page_idx + 1));
+            if let Ok(page) = load_page(&doc, page_idx)
+                && let Ok(tp) = page.text()
+            {
+                out.push_str(&tp.all());
+            }
+        }
+
+        if let Some(parent) = output_txt.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(output_txt, out)?;
+        Ok(total)
+    }
+
+    /// Rasterizes selected (or all) pages at `dpi` and runs deterministic offline OCR (M6).
+    pub fn ocr_document_pages(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+        pages: Option<&[usize]>,
+        dpi: u32,
+        language_tag: Option<&str>,
+    ) -> Result<Vec<OcrPageResult>, RenderError> {
+        let doc = self.pdfium.load_pdf_from_file(path, password)?;
+        let total = usize::try_from(doc.pages().len()).unwrap_or(0);
+        let dpi_clamped = dpi.clamp(120, 400);
+
+        let indices: Vec<usize> = match pages {
+            Some(sel) if !sel.is_empty() => sel.to_vec(),
+            _ => (0..total).collect(),
+        };
+
+        let mut results = Vec::with_capacity(indices.len());
+        for page_idx in indices {
+            let page = load_page(&doc, page_idx)?;
+            let width_pt = page.width().value.max(72.0);
+            let target_w = ((width_pt / 72.0) * dpi_clamped as f32)
+                .round()
+                .clamp(600.0, 2600.0) as u32;
+            let bm = rasterize_pdf_page(&page, target_w, 0)?;
+            let ocr_res = recognize_bitmap_offline(&bm, page_idx, language_tag)?;
+            results.push(ocr_res);
+        }
+
+        Ok(results)
+    }
+
+    /// Extracts exact normalized glyph boxes, editable M4 text blocks, and detects both
     /// native AcroForm widgets and Apple-Preview-style heuristic fillable form fields.
     pub fn extract_page_structure(
         &self,
         path: &Path,
         page_index: usize,
     ) -> Result<PageStructureInfo, RenderError> {
-        let doc = self.pdfium.load_pdf_from_file(path, None)?;
+        self.extract_page_structure_with_password(path, None, page_index)
+    }
+
+    /// Password-aware variant of [`Self::extract_page_structure`].
+    pub fn extract_page_structure_with_password(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+        page_index: usize,
+    ) -> Result<PageStructureInfo, RenderError> {
+        let doc = self.pdfium.load_pdf_from_file(path, password)?;
         let page = load_page(&doc, page_index)?;
         let ps = page.page_size();
         let origin_x = ps.left().value;
@@ -482,8 +710,11 @@ impl PdfiumBackend {
             f.id = format!("p{page_index}_f{idx}");
         }
 
+        let text_blocks = group_glyphs_into_text_blocks(&glyphs, page_index, ph);
+
         Ok(PageStructureInfo {
             glyphs,
+            text_blocks,
             form_fields,
         })
     }
@@ -702,4 +933,67 @@ pub fn has_local_pdfium_library() -> bool {
     }
     Pdfium::pdfium_platform_library_name_at_path(Path::new("assets/bin")).exists()
         || Pdfium::pdfium_platform_library_name_at_path(Path::new(".")).exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ocr_and_export_roundtrip_when_pdfium_present() {
+        let cache = Arc::new(PageCache::new(32 * 1024 * 1024));
+        let Ok(backend) = PdfiumBackend::bind_default(cache) else {
+            // Headless CI without pdfium.dll skips live rendering test cleanly.
+            return;
+        };
+
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("samples")
+            .join("minimal_sample.pdf");
+        if !sample.exists() {
+            return;
+        }
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("ferropdf_render_test_{}", std::process::id()));
+        let pngs = backend
+            .export_pages_as_images(
+                &sample,
+                None,
+                &tmp_dir,
+                ExportImageFormat::Png,
+                120,
+                Some(&[0]),
+            )
+            .expect("export png");
+        assert_eq!(pngs.len(), 1);
+        assert!(pngs[0].exists());
+
+        let txt_path = tmp_dir.join("out.txt");
+        let pages = backend
+            .export_document_text(&sample, None, &txt_path)
+            .expect("export text");
+        assert!(pages >= 1);
+        assert!(
+            std::fs::read_to_string(&txt_path)
+                .expect("read txt")
+                .contains("FerroPDF")
+        );
+
+        if is_native_ocr_available() {
+            let ocr_res = backend
+                .ocr_document_pages(&sample, None, Some(&[0]), 180, None)
+                .expect("offline ocr");
+            assert_eq!(ocr_res.len(), 1);
+            assert!(
+                !ocr_res[0].full_text.trim().is_empty(),
+                "Expected Windows.Media.Ocr to extract text from sample page"
+            );
+            assert!(!ocr_res[0].words.is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

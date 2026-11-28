@@ -30,17 +30,18 @@ Legenda: `[x]` Implementato · `[~]` In corso / Base pronta · `[ ]` Pianificato
 - [ ] Import/Export annotazioni in formato standard XFDF
 
 ## M4 — Editing Contenuti & Redazione Reale
-- [ ] Inserimento, spostamento e ridimensionamento immagini
-- [ ] Modifica blocchi testo esistenti (ispezione font/bounding box + riscrittura stream)
-- [ ] **Redaction irreversibile**: rimozione effettiva di glyph e pixel sottostanti + sanitize
+- [x] Inserimento, spostamento e ridimensionamento immagini (PNG con `/SMask`, JPEG, TIFF, BMP, WebP)
+- [x] Modifica blocchi testo esistenti (ispezione bounding box/font + riscrittura stream)
+- [x] **Redaction irreversibile**: rimozione effettiva di glyph, annotazioni e pixel delle immagini sottostanti + sanitize
 
 ## M5 — Moduli Interattivi & Firme Digitali
-- [ ] Compilazione completa AcroForm (testo, checkbox, radio, dropdown, firme grafiche)
+- [~] Compilazione completa AcroForm (testo, checkbox) e rilevamento euristico su PDF piatti
 - [ ] Form Builder visuale (creazione campi e gestione tab-order)
 - [ ] Firma digitale crittografica PAdES / CMS (`.p12`/`.pfx`, RFC 3161) e verifica certificati
 
 ## M6 — Sicurezza, Ottimizzazione & OCR Offline
-- [ ] Cifratura AES-128 / AES-256 con password di apertura e permessi
-- [ ] Ottimizzazione/compressione PDF (ricampionamento immagini e garbage collection oggetti)
-- [ ] Export PNG/JPEG/TIFF/Text e importazione da immagini/scanner
-- [ ] OCR locale offline opzionale (`ocrs`, deterministico, nessuna AI generativa)
+- [x] Cifratura AES-128 / AES-256 con password di apertura/permessi, decifratura e apertura PDF protetti in GUI
+- [x] Sanitize metadati (`/Info`, XMP, `/PieceInfo`, JavaScript/azioni)
+- [x] Ottimizzazione/compressione PDF (ricampionamento immagini JPEG, garbage collection oggetti e Object Streams)
+- [x] Export PNG/JPEG/TIFF/Text e importazione immagini in PDF multipagina
+- [x] OCR locale offline deterministico (Windows native `Windows.Media.Ocr` + layer testo invisibile ricercabile `3 Tr`, zero AI generativa)

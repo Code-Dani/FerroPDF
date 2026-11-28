@@ -177,7 +177,32 @@ pub struct DetectedFormField {
     pub initial_value: String,
 }
 
-/// Specific payload for each supported PDF annotation and content addition tool.
+/// An existing line/block of PDF text detected from glyph geometry, ready for inline editing (M4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditableTextBlock {
+    pub id: String,
+    pub page_index: usize,
+    pub rect: NormalizedRect,
+    pub text: String,
+    pub font_size_pt: f32,
+}
+
+/// A single word recognized by the offline deterministic OCR engine (M6).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrWord {
+    pub text: String,
+    pub rect: NormalizedRect,
+}
+
+/// OCR output for a single rendered PDF page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OcrPageResult {
+    pub page_index: usize,
+    pub full_text: String,
+    pub words: Vec<OcrWord>,
+}
+
+/// Specific payload for each supported PDF annotation and content editing tool.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnnotationKind {
     /// Freehand pen drawing (polyline in normalized coordinates).
@@ -204,6 +229,25 @@ pub enum AnnotationKind {
         font_size_pt: f32,
         color: AnnotationColor,
     },
+    /// Inserted raster image (PNG/JPEG/TIFF/BMP/WebP), movable & resizable on page (M4).
+    Image {
+        rect: NormalizedRect,
+        rgba: Arc<Vec<u8>>,
+        width: u32,
+        height: u32,
+        raw_bytes: Arc<Vec<u8>>,
+        format_ext: String,
+    },
+    /// In-place replacement of an existing PDF text block (M4).
+    TextReplace {
+        rect: NormalizedRect,
+        original_text: String,
+        new_text: String,
+        font_size_pt: f32,
+        color: AnnotationColor,
+    },
+    /// Pending irreversible redaction zone (strips glyphs, image pixels & annotations on apply) (M4).
+    Redaction { rect: NormalizedRect },
 }
 
 /// A single annotation or content element placed on a PDF page.
@@ -418,6 +462,93 @@ fn group_glyphs_into_line_rects(selected: &[TextGlyphBox]) -> Vec<NormalizedRect
     line_rects
 }
 
+/// Groups PDFium character glyphs into editable horizontal text blocks/lines with estimated font
+/// sizes for M4 inline text editing.
+#[must_use]
+pub fn group_glyphs_into_text_blocks(
+    glyphs: &[TextGlyphBox],
+    page_index: usize,
+    page_height_pt: f32,
+) -> Vec<EditableTextBlock> {
+    let mut visible: Vec<TextGlyphBox> = glyphs
+        .iter()
+        .copied()
+        .filter(|g| !g.ch.is_control() && (g.x1 - g.x0) > 0.0003)
+        .collect();
+
+    if visible.is_empty() {
+        return Vec::new();
+    }
+
+    visible.sort_by(|a, b| {
+        let tol = 0.55 * a.height().max(b.height());
+        if (a.center_y() - b.center_y()).abs() <= tol {
+            a.x0.total_cmp(&b.x0)
+        } else {
+            a.center_y().total_cmp(&b.center_y())
+        }
+    });
+
+    struct AccBlock {
+        rect: NormalizedRect,
+        text: String,
+        max_h: f32,
+        last_x1: f32,
+    }
+
+    let mut accs: Vec<AccBlock> = Vec::new();
+    for g in visible {
+        if g.ch.is_whitespace() {
+            continue;
+        }
+        let mut merged = false;
+        if let Some(last) = accs.last_mut() {
+            let line_h = last.max_h.max(g.height());
+            let same_line = (g.center_y() - last.rect.center_y()).abs() <= line_h * 0.60;
+            let gap = g.x0 - last.last_x1;
+            let max_word_gap = (line_h * 2.2).clamp(0.025, 0.085);
+            if same_line && gap >= -0.008 && gap <= max_word_gap {
+                let space_thresh = (line_h * 0.28).clamp(0.003, 0.015);
+                if gap > space_thresh && !last.text.ends_with(' ') {
+                    last.text.push(' ');
+                }
+                last.text.push(g.ch);
+                last.rect.x0 = last.rect.x0.min(g.x0);
+                last.rect.x1 = last.rect.x1.max(g.x1);
+                last.rect.y0 = last.rect.y0.min(g.y0);
+                last.rect.y1 = last.rect.y1.max(g.y1);
+                last.max_h = line_h;
+                last.last_x1 = last.last_x1.max(g.x1);
+                merged = true;
+            }
+        }
+        if !merged {
+            accs.push(AccBlock {
+                rect: NormalizedRect::new(g.x0, g.y0, g.x1, g.y1),
+                text: g.ch.to_string(),
+                max_h: g.height(),
+                last_x1: g.x1,
+            });
+        }
+    }
+
+    let ph = page_height_pt.max(100.0);
+    accs.into_iter()
+        .filter(|b| b.text.trim().len() >= 2 && b.rect.width() >= 0.012)
+        .enumerate()
+        .map(|(idx, b)| {
+            let est_font_pt = (b.max_h * ph * 0.85).clamp(7.0, 48.0);
+            EditableTextBlock {
+                id: format!("p{page_index}_tb{idx}"),
+                page_index,
+                rect: b.rect,
+                text: b.text.trim().to_owned(),
+                font_size_pt: est_font_pt,
+            }
+        })
+        .collect()
+}
+
 /// Renders a **transparent** RGBA8 overlay layer (`overlay_width × overlay_height`) containing
 /// temporary search match highlights, committed annotations, and live-in-progress highlights/ink.
 ///
@@ -485,7 +616,79 @@ fn draw_overlay_kind(
             let radius = ((thickness_pt * width as f32 / 595.0) * 0.5).clamp(1.0, 10.0);
             draw_polyline(pixels, width, height, points, *color, radius);
         }
-        AnnotationKind::StickyNote { .. } | AnnotationKind::TextBox { .. } => {}
+        AnnotationKind::StickyNote { .. }
+        | AnnotationKind::TextBox { .. }
+        | AnnotationKind::Image { .. } => {}
+        AnnotationKind::TextReplace { rect, .. } => {
+            draw_solid_rect(pixels, width, height, *rect, (255, 255, 255, 245));
+        }
+        AnnotationKind::Redaction { rect } => {
+            draw_redaction_preview(pixels, width, height, *rect);
+        }
+    }
+}
+
+fn draw_solid_rect(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    rect: NormalizedRect,
+    (r, g, b, a): (u8, u8, u8, u8),
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let x0 = ((rect.x0 * width as f32).floor() as u32).min(width - 1);
+    let x1 = ((rect.x1 * width as f32).ceil() as u32).min(width - 1);
+    let y0 = ((rect.y0 * height as f32).floor() as u32).min(height - 1);
+    let y1 = ((rect.y1 * height as f32).ceil() as u32).min(height - 1);
+
+    for y in y0..=y1 {
+        let row = (y * width) as usize;
+        for x in x0..=x1 {
+            let idx = (row + x as usize) * 4;
+            if idx + 3 < pixels.len() {
+                pixels[idx] = r;
+                pixels[idx + 1] = g;
+                pixels[idx + 2] = b;
+                pixels[idx + 3] = a;
+            }
+        }
+    }
+}
+
+fn draw_redaction_preview(pixels: &mut [u8], width: u32, height: u32, rect: NormalizedRect) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let x0 = ((rect.x0 * width as f32).floor() as u32).min(width - 1);
+    let x1 = ((rect.x1 * width as f32).ceil() as u32).min(width - 1);
+    let y0 = ((rect.y0 * height as f32).floor() as u32).min(height - 1);
+    let y1 = ((rect.y1 * height as f32).ceil() as u32).min(height - 1);
+
+    for y in y0..=y1 {
+        let row = (y * width) as usize;
+        for x in x0..=x1 {
+            let is_border = x <= x0.saturating_add(1)
+                || x.saturating_add(1) >= x1
+                || y <= y0.saturating_add(1)
+                || y.saturating_add(1) >= y1;
+            let is_stripe = ((x + y) % 10) < 2;
+            let (r, g, b, a) = if is_border {
+                (220, 38, 38, 255)
+            } else if is_stripe {
+                (165, 24, 24, 210)
+            } else {
+                (14, 16, 20, 195)
+            };
+            let idx = (row + x as usize) * 4;
+            if idx + 3 < pixels.len() {
+                pixels[idx] = r;
+                pixels[idx + 1] = g;
+                pixels[idx + 2] = b;
+                pixels[idx + 3] = a;
+            }
+        }
     }
 }
 

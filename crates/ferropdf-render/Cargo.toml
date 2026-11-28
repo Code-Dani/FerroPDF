@@ -10,9 +10,13 @@ description = "High-fidelity asynchronous PDF rendering engine backed by PDFium.
 
 [dependencies]
 ferropdf-core = { path = "../ferropdf-core" }
+image.workspace = true
 parking_lot.workspace = true
 pdfium-render.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams"] }
 
 [lints]
 workspace = true

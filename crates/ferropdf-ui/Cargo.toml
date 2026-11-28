@@ -17,9 +17,13 @@ ferropdf-core = { path = "../ferropdf-core" }
 ferropdf-render = { path = "../ferropdf-render" }
 ferropdf-struct = { path = "../ferropdf-struct" }
 iced.workspace = true
+image.workspace = true
 rfd.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true
